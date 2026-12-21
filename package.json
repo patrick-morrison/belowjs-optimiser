@@ -38,7 +38,7 @@
     "compression"
   ],
   "author": "Patrick Morrison",
-  "license": "GPL-3.0",
+  "license": "MIT",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/patrick-morrison/belowjs-optimiser.git"

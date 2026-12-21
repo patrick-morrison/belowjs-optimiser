@@ -184,4 +184,4 @@ npm run release:check
 
 ## License
 
-GPL-3.0
+MIT. See [LICENSE](LICENSE). Releases up to 2.1.0 were published under GPL-3.0.
