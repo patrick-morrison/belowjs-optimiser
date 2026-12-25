@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync } from 'fs';
 import { basename, dirname, join } from 'path';
 import { spawn } from 'child_process';
+import { gltfTransformCommand } from './gltf-transform-cli.js';
 
 /**
  * Run a shell command and return a promise
@@ -66,7 +67,7 @@ export async function unpack(inputPath, outputDir) {
 
   try {
     // Try KTX2 decompression
-    await exec('npx', ['gltf-transform', 'ktxdecompress', inputPath, tempPath]);
+    await exec(...gltfTransformCommand(['ktxdecompress', inputPath, tempPath]));
   } catch {
     // If decompression fails, use original (might not have KTX2)
     const { copyFileSync } = await import('fs');
@@ -74,7 +75,7 @@ export async function unpack(inputPath, outputDir) {
   }
 
   // Convert to GLTF with separate textures
-  await exec('npx', ['gltf-transform', 'copy', tempPath, gltfPath]);
+  await exec(...gltfTransformCommand(['copy', tempPath, gltfPath]));
 
   // Clean up temp file
   const { unlinkSync } = await import('fs');

@@ -1,6 +1,6 @@
 import { NodeIO } from '@gltf-transform/core';
 import { KHRONOS_EXTENSIONS } from '@gltf-transform/extensions';
-import { dedup, weld, join, simplify, draco } from '@gltf-transform/functions';
+import { dedup, weld, join, prune, draco, compactPrimitive } from '@gltf-transform/functions';
 import { MeshoptSimplifier } from 'meshoptimizer';
 import draco3d from 'draco3dgltf';
 import sharp from 'sharp';
@@ -10,6 +10,7 @@ import { tmpdir } from 'os';
 import { join as pathJoin, basename } from 'path';
 import { randomUUID } from 'crypto';
 import { getFileSize } from './inspect.js';
+import { gltfTransformCommand } from './gltf-transform-cli.js';
 
 /**
  * Run a shell command and return a promise
@@ -181,6 +182,15 @@ async function resizeTextures(document, maxWidth, maxHeight) {
   }
 }
 
+function hasKtx2Textures(document) {
+  return document.getRoot().listTextures().some((texture) => {
+    const image = texture.getImage();
+    // Trust the bytes, not the MIME type: some exports label PNG/JPEG
+    // images as image/ktx2 (resizeTextures corrects those).
+    return image && detectImageFormat(image) === 'ktx2';
+  });
+}
+
 /**
  * Count polygons from a document
  */
@@ -228,47 +238,140 @@ function applyUniformScale(document, factor) {
 }
 
 /**
- * Simplify a document to target polygon count
- * Uses multi-attempt approach with increasing aggression
+ * Simplify a document to a target polygon count.
+ *
+ * Photogrammetry exports split the mesh by texture page, and each page's
+ * patches are scattered across the whole model. Simplifying each primitive on
+ * its own (gltf-transform's simplify) treats every patch edge as a border, so
+ * with borders locked it stalls far above the target, and with them unlocked
+ * it opens cracks between pages. Instead, every triangle primitive is
+ * simplified together as one mesh: patch edges shared between pages become
+ * seams that move together, so the target is reachable without cracks.
+ * The primitive index is passed as a heavily weighted attribute so collapses
+ * never pull a triangle across texture pages.
  */
-async function simplifyDocument(document, targetPolygons, onProgress) {
-  // Ensure MeshoptSimplifier is ready
+// [u, v, primitive index]: UVs guide seam collapses; the large primitive
+// weight keeps triangles on their own texture page.
+const SIMPLIFY_ATTRIBUTE_WEIGHTS = [0.5, 0.5, 100];
+
+export async function simplifyDocument(document, targetPolygons, onProgress) {
   await MeshoptSimplifier.ready;
+  await document.transform(dedup(), weld(), join());
 
-  let currentPolygons = countPolygonsFromDocument(document);
-  const initialPolygons = currentPolygons;
-  const maxAttempts = 3;
+  const initialPolygons = countPolygonsFromDocument(document);
+  const entries = collectSimplifiablePrimitives(document);
+  if (entries.length === 0) return { before: initialPolygons, after: initialPolygons };
 
-  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-    if (currentPolygons <= targetPolygons) {
-      break;
-    }
-
-    // Calculate ratio with increasing aggression (0.65^n)
-    const aggression = Math.pow(0.65, attempt - 1);
-    let ratio = (targetPolygons / currentPolygons) * aggression;
-    ratio = Math.max(0.01, Math.min(1.0, ratio));
-
-    if (onProgress) {
-      onProgress('simplify', `Simplifying (attempt ${attempt}/${maxAttempts}, ratio: ${ratio.toFixed(3)})...`);
-    }
-
-    // Run simplification pipeline
-    await document.transform(
-      dedup(),
-      weld(),
-      join(),
-      simplify({ simplifier: MeshoptSimplifier, ratio, error: 0.005, lockBorder: true })
-    );
-
-    currentPolygons = countPolygonsFromDocument(document);
-
-    if (currentPolygons <= targetPolygons) {
-      break;
-    }
+  let vertexCount = 0;
+  let indexCount = 0;
+  for (const { prim } of entries) {
+    vertexCount += prim.getAttribute('POSITION').getCount();
+    indexCount += prim.getIndices().getCount();
   }
 
-  return { before: initialPolygons, after: currentPolygons };
+  // Positions in world space so shared edges between primitives line up
+  // exactly; attributes are [u, v, primitive index].
+  const positions = new Float32Array(vertexCount * 3);
+  const attributes = new Float32Array(vertexCount * 3);
+  const indices = new Uint32Array(indexCount);
+  const owner = new Uint32Array(vertexCount);
+  const baseVertex = [];
+  let vertexOffset = 0;
+  let indexOffset = 0;
+  const point = [0, 0, 0];
+  entries.forEach(({ prim, matrix }, primIndex) => {
+    const position = prim.getAttribute('POSITION');
+    const uv = prim.getAttribute('TEXCOORD_0');
+    const count = position.getCount();
+    baseVertex.push(vertexOffset);
+    for (let i = 0; i < count; i++) {
+      position.getElement(i, point);
+      const [x, y, z] = point;
+      const o = (vertexOffset + i) * 3;
+      positions[o] = matrix[0] * x + matrix[4] * y + matrix[8] * z + matrix[12];
+      positions[o + 1] = matrix[1] * x + matrix[5] * y + matrix[9] * z + matrix[13];
+      positions[o + 2] = matrix[2] * x + matrix[6] * y + matrix[10] * z + matrix[14];
+      if (uv) {
+        uv.getElement(i, point);
+        attributes[o] = point[0];
+        attributes[o + 1] = point[1];
+      }
+      attributes[o + 2] = primIndex;
+      owner[vertexOffset + i] = primIndex;
+    }
+    const source = prim.getIndices().getArray();
+    for (let i = 0; i < source.length; i++) indices[indexOffset + i] = source[i] + vertexOffset;
+    vertexOffset += count;
+    indexOffset += source.length;
+  });
+
+  const lockedPolygons = initialPolygons - indexCount / 3;
+  const targetIndexCount = Math.max(0, Math.floor(targetPolygons - lockedPolygons)) * 3;
+  let result = indices;
+  const errorLimits = [0.01, 0.02, 0.05];
+  for (let attempt = 0; attempt < errorLimits.length; attempt++) {
+    if (onProgress) {
+      onProgress('simplify', `Simplifying (attempt ${attempt + 1}/${errorLimits.length})...`);
+    }
+    [result] = MeshoptSimplifier.simplifyWithAttributes(
+      indices, positions, 3, attributes, 3, SIMPLIFY_ATTRIBUTE_WEIGHTS, null,
+      Math.min(targetIndexCount, indices.length), errorLimits[attempt], ['LockBorder', 'Permissive']
+    );
+    if (result.length <= targetIndexCount) break;
+  }
+
+  // Split the simplified triangles back into their primitives.
+  const perPrimitive = entries.map(() => []);
+  let crossPage = 0;
+  for (let t = 0; t < result.length; t += 3) {
+    const k = owner[result[t]];
+    if (owner[result[t + 1]] !== k || owner[result[t + 2]] !== k) {
+      crossPage++;
+      continue;
+    }
+    perPrimitive[k].push(result[t] - baseVertex[k], result[t + 1] - baseVertex[k], result[t + 2] - baseVertex[k]);
+  }
+  entries.forEach(({ prim }, k) => {
+    const oldIndices = prim.getIndices();
+    const array = new Uint32Array(perPrimitive[k]);
+    prim.setIndices(document.createAccessor()
+      .setType('SCALAR')
+      .setArray(array)
+      .setBuffer(oldIndices.getBuffer()));
+    if (oldIndices.listParents().length === 1) oldIndices.dispose();
+    compactPrimitive(prim);
+  });
+  for (const mesh of document.getRoot().listMeshes()) {
+    for (const prim of mesh.listPrimitives()) {
+      if (prim.getIndices() && prim.getIndices().getCount() === 0) prim.dispose();
+    }
+  }
+  // keepAttributes: prune() otherwise deletes NORMAL from KHR_materials_unlit primitives (Sketchfab's
+  // vertex-coloured exports), and Below.js lights every model, so it rebuilds normals from the simplified
+  // mesh and shows stripes.
+  await document.transform(prune({ keepAttributes: true }));
+
+  return { before: initialPolygons, after: countPolygonsFromDocument(document), crossPage };
+}
+
+/**
+ * Indexed triangle primitives, each with the world matrix of the first node
+ * that uses its mesh. Other primitives are left untouched.
+ */
+function collectSimplifiablePrimitives(document) {
+  const entries = [];
+  const seen = new Set();
+  for (const node of document.getRoot().listNodes()) {
+    const mesh = node.getMesh();
+    if (!mesh) continue;
+    for (const prim of mesh.listPrimitives()) {
+      if (seen.has(prim)) continue;
+      seen.add(prim);
+      if (prim.getMode() !== 4 || !prim.getIndices() || !prim.getAttribute('POSITION')) continue;
+      entries.push({ prim, matrix: node.getWorldMatrix() });
+    }
+  }
+  return entries;
 }
 
 /**
@@ -326,6 +429,18 @@ export async function pack(inputPath, options = {}) {
       inputSize = getFileSize(inputPath);
     }
 
+    // Textures that are already KTX2 can't be resized or re-encoded, so an
+    // 8192px KTX2 input would pass straight through. Decode them first.
+    if (hasKtx2Textures(document)) {
+      onProgress('load', 'Decoding existing KTX2 textures...');
+      const tempEncoded = pathJoin(tempDir, 'ktx2-input.glb');
+      const tempDecoded = pathJoin(tempDir, 'ktx2-decoded.glb');
+      await io.write(tempEncoded, document);
+      await exec(...gltfTransformCommand(['ktxdecompress', tempEncoded, tempDecoded]));
+      document = await io.read(tempDecoded);
+      onStep('load', true, 'Decoded existing KTX2 textures');
+    }
+
     onStep('load', true, 'Model loaded');
 
     // Step 1b: Optional uniform scene scaling
@@ -347,7 +462,10 @@ export async function pack(inputPath, options = {}) {
       const result = await simplifyDocument(document, targetPolygons, onProgress);
       polygonsAfter = result.after;
 
-      onStep('simplify', true, `Simplified: ${result.before.toLocaleString()} → ${result.after.toLocaleString()} polygons`);
+      const reachedTarget = result.after <= targetPolygons;
+      onStep('simplify', reachedTarget, reachedTarget
+        ? `Simplified: ${result.before.toLocaleString()} → ${result.after.toLocaleString()} polygons`
+        : `Simplified: ${result.before.toLocaleString()} → ${result.after.toLocaleString()} polygons, still above the ${targetPolygons.toLocaleString()} target`);
     } else if (shouldSimplify) {
       onStep('simplify', true, `Polygons: ${polygonsBefore.toLocaleString()} (within limits)`);
     } else {
@@ -366,7 +484,7 @@ export async function pack(inputPath, options = {}) {
     // Step 4: KTX2 compression (requires ktx CLI - no pure JS encoder available)
     const tempKtx = pathJoin(tempDir, 'ktx.glb');
     onProgress('ktx2', 'Converting textures to KTX2...');
-    await exec('npx', ['gltf-transform', 'etc1s', tempResized, tempKtx, '--quality', '64']);
+    await exec(...gltfTransformCommand(['etc1s', tempResized, tempKtx, '--quality', '64']));
     onStep('ktx2', true, 'Textures compressed to KTX2');
 
     // Reload document with KTX2 textures
