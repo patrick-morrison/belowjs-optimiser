@@ -1,0 +1,11 @@
+{
+  "name": "belowktx",
+  "version": "0.2.0",
+  "compiler": "rustc 1.88.0 (6b00bc388 2025-06-23)",
+  "target": "wasm32-unknown-unknown",
+  "rustflags": "-C target-feature=+simd128",
+  "bytes": 207810,
+  "sha256": {
+    "belowktx.wasm": "a42de09b6323750e233911bee150938603a14cef27e09d8fe129b6615b440e8d"
+  }
+}

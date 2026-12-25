@@ -17,7 +17,7 @@
             "@gltf-transform/core": "https://esm.sh/@gltf-transform/core@4.4.2",
             "@gltf-transform/extensions": "https://esm.sh/@gltf-transform/extensions@4.4.2?external=@gltf-transform/core",
             "@gltf-transform/functions": "https://esm.sh/@gltf-transform/functions@4.4.2?external=@gltf-transform/core,@gltf-transform/extensions",
-            "meshoptimizer": "https://esm.sh/meshoptimizer@0.21.0",
+            "meshoptimizer": "https://esm.sh/meshoptimizer@1.3.0",
             "three/examples/jsm/loaders/KTX2Loader.js": "https://unpkg.com/three@0.179.1/examples/jsm/loaders/KTX2Loader.js",
             "three/examples/jsm/loaders/OBJLoader.js": "https://unpkg.com/three@0.179.1/examples/jsm/loaders/OBJLoader.js",
             "three/examples/jsm/loaders/MTLLoader.js": "https://unpkg.com/three@0.179.1/examples/jsm/loaders/MTLLoader.js",
@@ -378,6 +378,35 @@
       grid-template-columns: repeat(2, minmax(0, 1fr));
     }
 
+    .model-stats .tiles3d-controls {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      margin-top: 2px;
+      padding-top: 8px;
+      border-top: 1px solid #334155;
+    }
+
+    .model-stats .tiles3d-label {
+      font-size: 11px;
+      font-weight: 600;
+      color: #cbd5e1;
+    }
+
+    .model-stats .tiles3d-row {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) auto;
+      gap: 6px;
+      align-items: center;
+    }
+
+    .model-stats .tiles3d-row .action-btn {
+      flex: none;
+      width: auto;
+      white-space: nowrap;
+      padding: 7px 10px;
+    }
+
     .model-stats .texture-policy {
       display: flex;
       align-items: center;
@@ -572,7 +601,9 @@
     .optimize-overlay {
       position: fixed;
       inset: 0;
-      background: rgba(15, 23, 42, 0.95);
+      background: rgba(15, 23, 42, 0.90);
+      backdrop-filter: blur(8px);
+      -webkit-backdrop-filter: blur(8px);
       display: flex;
       flex-direction: column;
       align-items: center;
@@ -580,7 +611,7 @@
       z-index: 3000;
       opacity: 0;
       pointer-events: none;
-      transition: opacity 0.3s ease;
+      transition: opacity 0.25s ease;
     }
 
     .optimize-overlay.visible {
@@ -589,12 +620,12 @@
     }
 
     .optimize-overlay .spinner {
-      width: 60px;
-      height: 60px;
-      border: 4px solid #334155;
-      border-top-color: #3b82f6;
+      width: 48px;
+      height: 48px;
+      border: 3px solid rgba(148, 163, 184, 0.25);
+      border-top-color: #60a5fa;
       border-radius: 50%;
-      animation: spin 1s linear infinite;
+      animation: spin 0.85s linear infinite;
     }
 
     .optimize-overlay.overlay-spinner .spinner {
@@ -607,11 +638,12 @@
     }
 
     .optimize-overlay.overlay-progress .spinner {
-      display: none;
+      display: block;
+      width: 40px;
+      height: 40px;
     }
 
-    .optimize-overlay.overlay-progress .progress-meta,
-    .optimize-overlay.overlay-progress .progress-track {
+    .optimize-overlay.overlay-progress .progress-meta {
       display: flex;
     }
 
@@ -621,11 +653,14 @@
 
     .status-note {
       display: flex;
+      flex-wrap: wrap;
       align-items: center;
       justify-content: center;
-      gap: 6px;
+      gap: 4px 6px;
       margin-top: 8px;
       font-size: 12px;
+      line-height: 1.4;
+      text-align: center;
       color: #cbd5f5;
     }
 
@@ -636,30 +671,40 @@
     }
 
     .optimize-overlay .status {
-      margin-top: 20px;
+      margin-top: 18px;
       font-size: 18px;
-      color: #e2e8f0;
+      font-weight: 500;
+      color: #f1f5f9;
       text-align: center;
       letter-spacing: 0.01em;
     }
 
     .optimize-overlay .step {
-      margin-top: 10px;
-      font-size: 14px;
+      margin-top: 8px;
+      font-size: 13px;
       color: #94a3b8;
-      width: min(640px, 86vw);
-      min-height: 1.5em;
+      width: min(560px, 86vw);
+      min-height: 1.45em;
       text-align: center;
-      line-height: 1.5;
+      line-height: 1.45;
     }
 
     .optimize-overlay .progress-meta {
-      margin-top: 12px;
-      width: min(420px, 80vw);
+      margin-top: 16px;
+      width: min(400px, 80vw);
       display: flex;
-      justify-content: flex-end;
+      justify-content: space-between;
+      align-items: center;
       font-size: 12px;
       color: #cbd5e1;
+      font-variant-numeric: tabular-nums;
+    }
+
+    #optimizeElapsed {
+      color: #94a3b8;
+      font-variant-numeric: tabular-nums;
+      min-width: 48px;
+      text-align: left;
     }
 
     #optimizePercent {
@@ -670,9 +715,9 @@
 
     .optimize-overlay .progress-track {
       margin-top: 6px;
-      width: min(420px, 80vw);
-      height: 8px;
-      background: rgba(148, 163, 184, 0.3);
+      width: min(400px, 80vw);
+      height: 6px;
+      background: rgba(148, 163, 184, 0.22);
       border-radius: 999px;
       overflow: hidden;
     }
@@ -682,30 +727,7 @@
       width: 0%;
       background: linear-gradient(90deg, #3b82f6, #60a5fa);
       border-radius: 999px;
-      transition: width 0.25s ease;
-    }
-
-    .optimize-overlay .warning {
-      margin-top: 20px;
-      font-size: 12px;
-      color: #f59e0b;
-      max-width: 420px;
-      text-align: center;
-      line-height: 1.65;
-      padding: 10px 14px;
-      border-radius: 10px;
-      background: rgba(15, 23, 42, 0.45);
-      border: 1px solid rgba(245, 158, 11, 0.22);
-    }
-
-    .optimize-overlay .warning a {
-      color: #93c5fd;
-      text-decoration: underline;
-      cursor: pointer;
-    }
-
-    .optimize-overlay .warning a:hover {
-      color: #bfdbfe;
+      transition: width 0.25s cubic-bezier(0.22, 1, 0.36, 1);
     }
 
     .model-stats .cli-hint {
@@ -787,23 +809,16 @@
   <div class="loaded-hint" id="loadedHint">Drop another model to replace</div>
 
   <!-- Optimization loading overlay -->
-  <div class="optimize-overlay" id="optimizeOverlay">
-    <div class="spinner"></div>
+  <div class="optimize-overlay" id="optimizeOverlay" role="status" aria-live="polite">
+    <div class="spinner" aria-hidden="true"></div>
     <div class="status" id="optimizeStatus">Working...</div>
     <div class="step" id="optimizeStep">Initialising...</div>
     <div class="progress-meta">
+      <span id="optimizeElapsed">0.0s</span>
       <span id="optimizePercent">0%</span>
     </div>
     <div class="progress-track">
       <div class="progress-fill" id="optimizeProgressBar"></div>
-    </div>
-    <div class="warning" id="optimizeWarning">
-      Experimental: browser optimisation can crash on large models due to browser memory limits.<br>
-      This can take a few minutes for larger files.<br>
-      Keep this tab focussed while optimising.<br>
-      For a faster, more robust experience, use the CLI on
-      <a href="https://github.com/patrick-morrison/below-optimiser" target="_blank"
-        rel="noopener noreferrer">GitHub</a>.
     </div>
   </div>
 
@@ -830,6 +845,11 @@
           title="Preserve source dimensions. Uncheck to cap textures at 4096px.">
           <input type="checkbox" id="preserveFullResTextures" checked>
           <span>Full-res textures</span>
+        </label>
+        <label class="texture-policy" id="lod500kControls" style="display: none;"
+          title="Also export a 500K-triangle GLB reusing the same encoded KTX2 textures.">
+          <input type="checkbox" id="generateLod500k">
+          <span>Also build 500K LOD</span>
         </label>
         <div class="transform-group" id="transformTools" style="display: none;">
           <div class="transform-title">Scale & orientation</div>
@@ -864,6 +884,20 @@
         <div class="actions" id="actionButtons" style="display: none;">
           <button class="action-btn primary" id="optimiseBtn">Optimise</button>
           <button class="action-btn success" id="downloadBtn" style="display: none;">Download</button>
+          <button class="action-btn success" id="download500kBtn" style="display: none;">Download 500K</button>
+        </div>
+        <div class="tiles3d-controls" id="tiles3dControls" style="display: none;">
+          <label class="tiles3d-label" for="tiles3dPreset">3D Tiles (.3tz)</label>
+          <div class="tiles3d-row">
+            <select class="scale-input" id="tiles3dPreset"
+              title="Draco compression preset for 3D Tiles 1.1 (.3tz) export">
+              <option value="balanced" selected>Balanced (16/12/14)</option>
+              <option value="compact">Compact (14/10/14)</option>
+              <option value="exact20">Exact 20-bit</option>
+            </select>
+            <button class="action-btn secondary" id="export3tzBtn" type="button"
+              title="Export a 3D Tiles 1.1 (.3tz) archive with shared KTX2 textures">Export .3tz</button>
+          </div>
         </div>
       </div>
     </details>
@@ -890,8 +924,15 @@
   <script type="module">
     import { afterNextPaint, preparePreview } from './browser/preview-loading.js?v=20260923';
     import { encoderURLs, getBrowserEncoderBackend, MAX_SOURCE_PIXELS } from './browser/encoder-backend.js?v=basis25-20260923';
+    import {
+      buildTileset3tz,
+      createTileWorkerPool,
+      DRACO_PRESET_3TZ_BALANCED,
+      DRACO_PRESET_3TZ_COMPACT,
+      DRACO_PRESET_20BIT_EB,
+    } from './browser/tiles3d-3tz.js?v=belowktx-20261225';
     import { ModelViewer } from 'belowjs';
-    import { WebIO, ImageUtils } from '@gltf-transform/core';
+    import { Document, WebIO, ImageUtils } from '@gltf-transform/core';
     import * as THREE from 'three';
     import { KTX2Loader } from 'three/examples/jsm/loaders/KTX2Loader.js';
     import { OBJLoader } from 'three/examples/jsm/loaders/OBJLoader.js';
@@ -915,8 +956,10 @@
     // State for optimization
     let originalArrayBuffer = null;
     let optimizedArrayBuffer = null;
+    let optimized500kArrayBuffer = null;
     let isShowingOptimized = false;
     let isOptimizing = false;
+    let isExporting3tz = false;
     let isImporting = false;
     let isPreparingPreview = false;
     let optimizationError = '';
@@ -957,6 +1000,12 @@
     const actionButtons = document.getElementById('actionButtons');
     const optimiseBtn = document.getElementById('optimiseBtn');
     const downloadBtn = document.getElementById('downloadBtn');
+    const download500kBtn = document.getElementById('download500kBtn');
+    const lod500kControls = document.getElementById('lod500kControls');
+    const generateLod500kInput = document.getElementById('generateLod500k');
+    const tiles3dControls = document.getElementById('tiles3dControls');
+    const tiles3dPresetSelect = document.getElementById('tiles3dPreset');
+    const export3tzBtn = document.getElementById('export3tzBtn');
     const optimiseSection = document.getElementById('optimiseSection');
     const transformTools = document.getElementById('transformTools');
     const scaleControls = document.getElementById('scaleControls');
@@ -985,6 +1034,7 @@
     const optimizeStatus = document.getElementById('optimizeStatus');
     const optimizeStep = document.getElementById('optimizeStep');
     const optimizeWarning = document.getElementById('optimizeWarning');
+    const optimizeElapsed = document.getElementById('optimizeElapsed');
     const optimizePercent = document.getElementById('optimizePercent');
     const optimizeProgressBar = document.getElementById('optimizeProgressBar');
 
@@ -1191,13 +1241,55 @@
       return `Step ${stepIndex}/${totalSteps}: ${safeLabel}`;
     }
 
-    function resetOptimizeProgress() {
-      optimizePercent.textContent = '0%';
-      optimizeProgressBar.style.width = '0%';
+    let optimizeElapsedTimer = null;
+    let optimizeElapsedStartMs = 0;
+    let optimizeMaxProgress = 0;
+
+    function formatElapsed(ms) {
+      const s = Math.max(0, ms) / 1000;
+      if (s < 60) return `${s.toFixed(1)}s`;
+      const mins = Math.floor(s / 60);
+      const secs = Math.floor(s % 60);
+      return `${mins}m ${String(secs).padStart(2, '0')}s`;
     }
 
-    function setOptimizeProgress(fraction) {
+    function formatTriCount(count) {
+      if (!Number.isFinite(count)) return '';
+      if (count >= 1000000) return `${(count / 1000000).toFixed(2).replace(/\.?0+$/, '')}M`;
+      if (count >= 1000) return `${Math.round(count / 1000)}K`;
+      return String(Math.round(count));
+    }
+
+    function updateOptimizeElapsed() {
+      if (!optimizeElapsed) return;
+      optimizeElapsed.textContent = formatElapsed(performance.now() - optimizeElapsedStartMs);
+    }
+
+    function startOptimizeElapsedTimer() {
+      stopOptimizeElapsedTimer();
+      optimizeElapsedStartMs = performance.now();
+      if (optimizeElapsed) optimizeElapsed.textContent = '0.0s';
+      optimizeElapsedTimer = setInterval(updateOptimizeElapsed, 100);
+    }
+
+    function stopOptimizeElapsedTimer() {
+      if (optimizeElapsedTimer !== null) {
+        clearInterval(optimizeElapsedTimer);
+        optimizeElapsedTimer = null;
+      }
+    }
+
+    function resetOptimizeProgress() {
+      optimizeMaxProgress = 0;
+      optimizePercent.textContent = '0%';
+      optimizeProgressBar.style.width = '0%';
+      if (optimizeElapsed) optimizeElapsed.textContent = '0.0s';
+    }
+
+    function setOptimizeProgress(fraction, { allowDecrease = false } = {}) {
       const clamped = Math.min(1, Math.max(0, Number(fraction) || 0));
+      if (!allowDecrease && clamped < optimizeMaxProgress) return;
+      optimizeMaxProgress = clamped;
       const percent = Math.round(clamped * 100);
       optimizePercent.textContent = `${percent}%`;
       optimizeProgressBar.style.width = `${(clamped * 100).toFixed(1)}%`;
@@ -1223,9 +1315,9 @@
     }
 
     function beforeUnloadHandler(event) {
-      if (!isOptimizing) return undefined;
+      if (!isOptimizing && !isExporting3tz) return undefined;
       event.preventDefault();
-      event.returnValue = 'Optimisation is still running.';
+      event.returnValue = isExporting3tz ? '3D Tiles export is still running.' : 'Optimisation is still running.';
       return event.returnValue;
     }
 
@@ -1243,6 +1335,7 @@
       if (show) {
         optimizeOverlay.classList.add('visible');
       } else {
+        stopOptimizeElapsedTimer();
         optimizeOverlay.classList.remove('visible');
         setOptimizeStatus('Working...');
       }
@@ -1252,14 +1345,16 @@
       optimizeOverlay.classList.remove('overlay-spinner', 'overlay-progress');
       if (mode === 'progress') {
         optimizeOverlay.classList.add('overlay-progress');
+        startOptimizeElapsedTimer();
       } else {
+        stopOptimizeElapsedTimer();
         optimizeOverlay.classList.add('overlay-spinner');
       }
     }
 
-    function setOptimizeWarningVisible(show) {
-      if (!optimizeWarning) return;
-      optimizeWarning.style.display = show ? 'block' : 'none';
+    function setOptimizeWarningVisible(_show) {
+      // Warning banner intentionally removed in favour of the calm focused loading overlay.
+      if (optimizeWarning) optimizeWarning.style.display = 'none';
     }
 
     function updateViewToggle() {
@@ -1282,9 +1377,6 @@
       const hasChanges = hasNewTextures || hasOptimized || hasScaleAdjustments || hasOrientationAdjustments || hasPendingScaleCommit;
       if (optimiseSection) {
         optimiseSection.style.display = hasBaseModel ? 'block' : 'none';
-        if (!hasBaseModel) {
-          optimiseSection.open = false;
-        }
       }
       if (actionButtons) {
         actionButtons.style.display = hasBaseModel ? 'flex' : 'none';
@@ -1295,11 +1387,33 @@
       if (texturePolicyControls) {
         texturePolicyControls.style.display = hasBaseModel ? 'flex' : 'none';
       }
+      if (lod500kControls) {
+        lod500kControls.style.display = hasBaseModel ? 'flex' : 'none';
+      }
       if (preserveFullResTexturesInput) {
-        preserveFullResTexturesInput.disabled = !hasBaseModel || isOptimizing;
+        preserveFullResTexturesInput.disabled = !hasBaseModel || isOptimizing || isExporting3tz;
+      }
+      if (generateLod500kInput) {
+        generateLod500kInput.disabled = !hasBaseModel || isOptimizing || isExporting3tz;
+      }
+      if (tiles3dControls) {
+        tiles3dControls.style.display = hasBaseModel ? 'flex' : 'none';
+      }
+      if (tiles3dPresetSelect) {
+        tiles3dPresetSelect.disabled = !hasBaseModel || isOptimizing || isExporting3tz;
+      }
+      if (export3tzBtn && !isExporting3tz) {
+        export3tzBtn.disabled = !hasBaseModel || isOptimizing;
+        export3tzBtn.textContent = 'Export .3tz';
       }
       downloadBtn.style.display = (hasBaseModel && hasChanges) ? 'block' : 'none';
       downloadBtn.disabled = !hasChanges;
+      if (download500kBtn) {
+        download500kBtn.style.display = (hasBaseModel && !!optimized500kArrayBuffer) ? 'block' : 'none';
+        download500kBtn.disabled = !optimized500kArrayBuffer;
+      }
+      const needs500kRebuild = hasBaseModel && hasOptimized && !!generateLod500kInput?.checked && !optimized500kArrayBuffer &&
+        ((lastOptimizationSummary?.stageTimings?.polysAfter ?? Infinity) > 500000);
       if (hasOptimized) {
         downloadBtn.textContent = 'Download (Optimised)';
       } else if (hasNewTextures || hasScaleAdjustments || hasOrientationAdjustments) {
@@ -1333,21 +1447,48 @@
         let status = 'Model ready.';
 
         if (hasOptimized) {
-          status = 'Optimised.';
+          const st = lastOptimizationSummary?.stageTimings || {};
+          const parts = [];
+          const hasTris = Number.isFinite(st.polysInitial) && Number.isFinite(st.polysAfter);
+          const triSummary = hasTris
+            ? (st.polysInitial !== st.polysAfter
+                ? `${formatTriCount(st.polysInitial)}→${formatTriCount(st.polysAfter)} tris`
+                : `${formatTriCount(st.polysAfter)} tris`)
+            : '';
+          const timeSummary = Number.isFinite(st.totalMs) ? formatElapsed(st.totalMs) : '';
+          if (timeSummary && triSummary) {
+            parts.push(`Optimised in ${timeSummary} (${triSummary}).`);
+          } else if (timeSummary) {
+            parts.push(`Optimised in ${timeSummary}.`);
+          } else if (triSummary) {
+            parts.push(`Optimised (${triSummary}).`);
+          } else {
+            parts.push('Optimised.');
+          }
           if (lastOptimizationSummary?.resizedTextures) {
             const resizedCount = lastOptimizationSummary.resizedTextureCount || 0;
-            status += resizedCount > 0
-              ? ` ${resizedCount} texture(s) were downscaled to ${lastOptimizationSummary.textureResizeLimit || MAX_BROWSER_TEXTURE_DIMENSION}px.`
-              : ` Large textures were downscaled to ${lastOptimizationSummary.textureResizeLimit || MAX_BROWSER_TEXTURE_DIMENSION}px.`;
+            const limit = lastOptimizationSummary.textureResizeLimit || MAX_BROWSER_TEXTURE_DIMENSION;
+            parts.push(resizedCount > 0
+              ? `${resizedCount} texture(s) capped to ${limit}px.`
+              : `Textures capped to ${limit}px.`);
           } else if (lastOptimizationSummary?.preserveFullResolutionTextures) {
-            status += ' Full-resolution textures preserved.';
+            parts.push('Full-res textures.');
+          }
+          if (lastOptimizationSummary?.lod500k) {
+            const lod = lastOptimizationSummary.lod500k;
+            parts.push(`500K LOD ready (${formatTriCount(lod.after)} tris, ${(lod.bytes / 1048576).toFixed(1)} MB).`);
+          } else if (needs500kRebuild) {
+            parts.push('500K LOD enabled — click Build 500K LOD.');
+          } else if (generateLod500kInput?.checked && (st.polysAfter ?? Infinity) <= 500000) {
+            parts.push('Already ≤500K tris; separate 500K LOD not needed.');
           }
           if (hasScaleAdjustments) {
-            status += ` Global scale set to x${currentScaleFactor.toFixed(4)}.`;
+            parts.push(`Scale x${currentScaleFactor.toFixed(4)}.`);
           }
           if (hasOrientationAdjustments) {
-            status += ' Orientation updated.';
+            parts.push('Orientation updated.');
           }
+          status = parts.join(' ');
         } else if (requiresReoptimisation) {
           status = 'Changes pending. Re-optimise to update the output.';
         } else if (hasNewTextures && hasScaleAdjustments && hasOrientationAdjustments) {
@@ -1385,10 +1526,16 @@
       }
 
       if (hasBaseModel) {
-        optimiseBtn.style.display = hasOptimized ? 'none' : 'block';
-        if (!isOptimizing) {
-          optimiseBtn.disabled = false;
-          optimiseBtn.textContent = requiresReoptimisation ? 'Re-optimise' : 'Optimise';
+        if (hasOptimized && !needs500kRebuild) {
+          optimiseBtn.style.display = 'none';
+        } else {
+          optimiseBtn.style.display = 'block';
+          if (!isOptimizing) {
+            optimiseBtn.disabled = isExporting3tz;
+            optimiseBtn.textContent = needs500kRebuild
+              ? 'Build 500K LOD'
+              : (requiresReoptimisation ? 'Re-optimise' : 'Optimise');
+          }
         }
       } else {
         optimiseBtn.style.display = 'none';
@@ -3447,8 +3594,224 @@
     }
 
     const KTX2_SUPPORTED_MIME_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
+    function detectImageMimeType(bytes) {
+      if (!bytes || bytes.byteLength < 12) return null;
+      const b = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes.buffer || bytes, bytes.byteOffset || 0, Math.min(12, bytes.byteLength));
+      if (b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47) return 'image/png';
+      if (b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) return 'image/jpeg';
+      if (b[0] === 0x52 && b[1] === 0x49 && b[2] === 0x46 && b[3] === 0x46 &&
+          b[8] === 0x57 && b[9] === 0x45 && b[10] === 0x42 && b[11] === 0x50) return 'image/webp';
+      if (b[0] === 0xab && b[1] === 0x4b && b[2] === 0x54 && b[3] === 0x58 &&
+          b[4] === 0x20 && b[5] === 0x32 && b[6] === 0x30 && b[7] === 0xbb &&
+          b[8] === 0x0d && b[9] === 0x0a && b[10] === 0x1a && b[11] === 0x0a) return 'image/ktx2';
+      return null;
+    }
+    function normalizeTextureMimeTypes(textures) {
+      let fixed = 0;
+      for (const texture of textures) {
+        const image = texture.getImage();
+        const actual = detectImageMimeType(image);
+        if (actual && actual !== texture.getMimeType()) {
+          texture.setMimeType(actual);
+          fixed++;
+        }
+      }
+      return fixed;
+    }
     const MAX_BROWSER_TEXTURE_DIMENSION = 4096;
     const KTX2_WORKER_URL = new URL('./browser/ktx2-worker.js?v=basis25-20260923', window.location.href).href;
+    const BELOWKTX_WORKER_URL = new URL('./browser/belowktx-worker.js?v=belowktx-20261225', window.location.href).href;
+    const BELOWKTX_SIMD_PROBE = new Uint8Array([
+      0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+      0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7b,
+      0x03, 0x02, 0x01, 0x00,
+      0x0a, 0x0a, 0x01, 0x08, 0x00, 0x41, 0x00, 0xfd, 0x0f, 0xfd, 0x62, 0x0b,
+    ]);
+    function isMobileOrIOSBrowser() {
+      const ua = navigator.userAgent || '';
+      return /iPhone|iPad|iPod|Android/i.test(ua) ||
+        (navigator.maxTouchPoints > 1 && /Macintosh/i.test(ua));
+    }
+    function canUseBelowKtx() {
+      try {
+        return typeof WebAssembly !== 'undefined' && WebAssembly.validate(BELOWKTX_SIMD_PROBE);
+      } catch {
+        return false;
+      }
+    }
+    function isNonFallbackTextureError(message) {
+      return /divisible by 4|exceeds the browser encoder|missing image data/i.test(String(message || ''));
+    }
+    const belowKtxWarmPool = [];
+    let lastBelowKtxPoolStats = { reusedCount: 0, spawnedCount: 0, poolWarm: 0 };
+
+    function createBelowKtxWorker() {
+      return new Worker(BELOWKTX_WORKER_URL, { type: 'module' });
+    }
+
+    function disposeBelowKtxWorker(worker) {
+      if (!worker) return;
+      try {
+        worker.onmessage = null;
+        worker.onerror = null;
+        worker.onmessageerror = null;
+        worker.terminate();
+      } catch { /* ignore */ }
+    }
+
+    function disposeBelowKtxPool() {
+      while (belowKtxWarmPool.length > 0) {
+        disposeBelowKtxWorker(belowKtxWarmPool.pop());
+      }
+    }
+
+    function parkBelowKtxWorker(worker) {
+      worker.onmessage = null;
+      worker.onmessageerror = null;
+      worker.onerror = () => {
+        const idx = belowKtxWarmPool.indexOf(worker);
+        if (idx !== -1) belowKtxWarmPool.splice(idx, 1);
+        disposeBelowKtxWorker(worker);
+      };
+      belowKtxWarmPool.push(worker);
+    }
+
+    async function extractTexturesForFallback(sourceGlbBuffer) {
+      if (!sourceGlbBuffer) return [];
+      const readIO = await initReadOnlyIO();
+      const doc = await readIO.readBinary(new Uint8Array(sourceGlbBuffer));
+      normalizeTextureMimeTypes(doc.getRoot().listTextures());
+      await doc.transform(dedup());
+      return doc.getRoot().listTextures().map((tex) => {
+        const img = tex.getImage();
+        return img ? img.slice() : null;
+      });
+    }
+
+    function runBelowKtxPool(tasks, maxConcurrency) {
+      if (tasks.length === 0) {
+        lastBelowKtxPoolStats = { reusedCount: 0, spawnedCount: 0, poolWarm: belowKtxWarmPool.length };
+        return Promise.resolve([]);
+      }
+      const maxWorkers = Math.max(1, maxConcurrency || 1);
+      // Release excess idle workers when stepping down concurrency (e.g. mobile or >16MP textures).
+      while (belowKtxWarmPool.length > maxWorkers) {
+        disposeBelowKtxWorker(belowKtxWarmPool.pop());
+      }
+      const poolSize = Math.min(maxWorkers, tasks.length);
+      const results = new Array(tasks.length);
+      const activeWorkers = [];
+      let reusedCount = 0;
+      let spawnedCount = 0;
+      let nextIndex = 0;
+      let aborted = false;
+
+      const terminateActive = () => {
+        while (activeWorkers.length > 0) {
+          disposeBelowKtxWorker(activeWorkers.pop());
+        }
+      };
+      const releaseWarm = () => {
+        while (activeWorkers.length > 0) {
+          parkBelowKtxWorker(activeWorkers.pop());
+        }
+        lastBelowKtxPoolStats = { reusedCount, spawnedCount, poolWarm: belowKtxWarmPool.length };
+      };
+
+      return new Promise((resolve, reject) => {
+        let inFlight = 0;
+        let completed = 0;
+
+        const failAll = (err) => {
+          if (aborted) return;
+          aborted = true;
+          terminateActive();
+          disposeBelowKtxPool();
+          lastBelowKtxPoolStats = { reusedCount, spawnedCount, poolWarm: 0 };
+          reject(err);
+        };
+
+        const dispatch = (worker) => {
+          if (aborted) return;
+          if (nextIndex >= tasks.length) {
+            if (inFlight === 0) {
+              releaseWarm();
+              resolve(results);
+            }
+            return;
+          }
+          const idx = nextIndex++;
+          const task = tasks[idx];
+          const id = `${Date.now()}-${idx}-${Math.random().toString(16).slice(2)}`;
+          inFlight++;
+          task.onStart?.();
+
+          let settled = false;
+          const finishTask = (ok, payload) => {
+            if (settled || aborted) return;
+            settled = true;
+            inFlight--;
+            if (!ok) {
+              window.__belowOptimiserLastWorkerResult = { ok: false, error: payload.message, backend: 'belowktx' };
+              failAll(payload);
+              return;
+            }
+            results[idx] = payload;
+            completed++;
+            window.__belowOptimiserLastWorkerResult = {
+              ok: true,
+              bytes: payload.ktx2Data.byteLength,
+              backend: payload.diagnostics?.backend || 'belowktx',
+              diagnostics: payload.diagnostics,
+            };
+            task.onDone?.(payload, completed);
+            dispatch(worker);
+          };
+
+          worker.onmessage = (event) => {
+            const data = event.data || {};
+            if (data.id !== id || data.phase) return;
+            if (data.ok) {
+              finishTask(true, { ktx2Data: new Uint8Array(data.ktx2Buffer), diagnostics: data.diagnostics || {} });
+            } else {
+              finishTask(false, new Error(data.error || 'BelowKTX encode failed.'));
+            }
+          };
+          worker.onerror = (event) => {
+            finishTask(false, new Error(event.message || 'BelowKTX worker crashed.'));
+          };
+          worker.onmessageerror = () => {
+            finishTask(false, new Error('Unable to read BelowKTX worker result.'));
+          };
+
+          try {
+            // Zero-copy Transferable handoff when task owns the full backing ArrayBuffer.
+            const isFullBuffer = task.imageBytes.byteOffset === 0 && task.imageBytes.byteLength === task.imageBytes.buffer.byteLength;
+            const transferBuf = isFullBuffer ? task.imageBytes.buffer : task.imageBytes.slice().buffer;
+            worker.postMessage({ id, imageBuffer: transferBuf, options: task.options }, [transferBuf]);
+          } catch (err) {
+            finishTask(false, err instanceof Error ? err : new Error(String(err)));
+          }
+        };
+
+        try {
+          for (let i = 0; i < poolSize; i++) {
+            let w;
+            if (belowKtxWarmPool.length > 0) {
+              w = belowKtxWarmPool.pop();
+              reusedCount++;
+            } else {
+              w = createBelowKtxWorker();
+              spawnedCount++;
+            }
+            activeWorkers.push(w);
+            dispatch(w);
+          }
+        } catch (err) {
+          failAll(err instanceof Error ? err : new Error(String(err)));
+        }
+      });
+    }
 
     function setTextureResizeState(state = {}) {
       textureResizeState = {
@@ -3759,8 +4122,14 @@
         await yieldToBrowser();
       }
 
-      if (root.listTextures().some((texture) => texture.getMimeType() === 'image/ktx2')) {
+      const ktx2Only = root.listTextures().filter((texture) => detectImageMimeType(texture.getImage()) === 'image/ktx2');
+      if (ktx2Only.length > 0) {
         gltfDocument.createExtension(KHRTextureBasisu).setRequired(true);
+      } else {
+        const basisuExt = root.listExtensionsUsed().find((ext) => ext.extensionName === KHRTextureBasisu.EXTENSION_NAME);
+        if (basisuExt && typeof gltfDocument.disposeExtension === 'function') {
+          gltfDocument.disposeExtension(KHRTextureBasisu.EXTENSION_NAME);
+        }
       }
 
       return {
@@ -3875,68 +4244,85 @@
       }
     }
 
-    // The optimization pipeline matching the shell script
-    async function optimizeModel(arrayBuffer) {
-      await yieldToBrowser();
-      await initGltfTransform();
+    // Dedicated warm mesh worker pipeline (joint multi-page simplify + Draco + dual 1.2M/500K export)
+    // running concurrently with the warm BelowKTX worker pool — 100% off the main UI thread!
+    const MESH_WORKER_URL = new URL('./browser/mesh-worker.js?v=belowktx-20261225c', window.location.href).href;
+    let warmMeshWorker = null;
+    let meshWorkerBusy = false;
+    let meshWorkerJobCount = 0;
 
-      setProgress('Reading model...');
-      const gltfDocument = await io.readBinary(new Uint8Array(arrayBuffer));
-
-      // Get initial stats
-      const root = gltfDocument.getRoot();
-      let totalTris = 0;
-      for (const mesh of root.listMeshes()) {
-        for (const prim of mesh.listPrimitives()) {
-          const indices = prim.getIndices();
-          if (indices) {
-            totalTris += indices.getCount() / 3;
-          } else {
-            const pos = prim.getAttribute('POSITION');
-            if (pos) totalTris += pos.getCount() / 3;
-          }
-        }
+    function getWarmMeshWorker() {
+      if (warmMeshWorker) {
+        return { worker: warmMeshWorker, reused: true };
       }
+      warmMeshWorker = new Worker(MESH_WORKER_URL, { type: 'module' });
+      meshWorkerJobCount = 0;
+      return { worker: warmMeshWorker, reused: false };
+    }
 
-      const transforms = [];
+    function parkWarmMeshWorker(worker) {
+      if (worker !== warmMeshWorker) return;
+      worker.onmessage = null;
+      worker.onmessageerror = null;
+      worker.onerror = () => {
+        if (warmMeshWorker === worker) disposeWarmMeshWorker();
+      };
+    }
 
-      // Always run dedup/weld/join; simplify only if needed
-      transforms.push({
-        label: 'Removing duplicates...',
-        transform: dedup()
-      });
+    function disposeWarmMeshWorker() {
+      if (!warmMeshWorker) return;
+      try {
+        warmMeshWorker.onmessage = null;
+        warmMeshWorker.onerror = null;
+        warmMeshWorker.onmessageerror = null;
+        warmMeshWorker.terminate();
+      } catch { /* ignore */ }
+      warmMeshWorker = null;
+      meshWorkerJobCount = 0;
+    }
 
-      transforms.push({
-        label: 'Welding vertices...',
-        transform: weld()
-      });
+    const TILES3D_WORKER_URL = new URL('./browser/tiles3d-worker.js?v=belowktx-20261225', window.location.href).href;
+    let warmTileWorkerPool = null;
 
-      transforms.push({
-        label: 'Joining meshes...',
-        transform: join()
-      });
-
-      // Simplify only if over target polycount
-      if (totalTris > 1200000) {
-        setProgress(`High polygon count (${Math.round(totalTris).toLocaleString()} tris). Running simplification...`);
-        const targetRatio = 1200000 / totalTris;
-        transforms.push({
-          label: `Simplifying to ~1.2M triangles (ratio: ${targetRatio.toFixed(3)})...`,
-          transform: simplify({
-            simplifier: meshoptSimplifier,
-            ratio: Math.max(targetRatio, 0.1),
-            error: 0.005,
-            lockBorder: true
-          })
+    function getWarmTileWorkerPool() {
+      if (!warmTileWorkerPool) {
+        const workerCount = isMobileOrIOSBrowser()
+          ? 1
+          : Math.min(6, Math.max(2, (navigator.hardwareConcurrency || 4) - 1));
+        warmTileWorkerPool = createTileWorkerPool({
+          workerUrl: TILES3D_WORKER_URL,
+          workerCount,
         });
       }
+      return warmTileWorkerPool;
+    }
 
-      const texturesList = root.listTextures();
-      const hasTextures = texturesList.length > 0;
-      let ktx2Candidates = [];
+    function disposeWarmTileWorkerPool() {
+      if (!warmTileWorkerPool) return;
+      try { warmTileWorkerPool.dispose(); } catch { /* ignore */ }
+      warmTileWorkerPool = null;
+    }
+
+    function getSelected3tzPreset() {
+      const value = tiles3dPresetSelect?.value || 'balanced';
+      if (value === 'compact') return { key: 'compact', dracoOptions: DRACO_PRESET_3TZ_COMPACT };
+      if (value === 'exact20') return { key: 'exact20', dracoOptions: DRACO_PRESET_20BIT_EB };
+      return { key: 'balanced', dracoOptions: DRACO_PRESET_3TZ_BALANCED };
+    }
+
+    window.addEventListener('pagehide', () => {
+      disposeWarmMeshWorker();
+      disposeBelowKtxPool();
+      disposeWarmTileWorkerPool();
+    });
+
+    async function optimizeModel(arrayBuffer) {
+      const pipelineStart = performance.now();
       const preserveFullResolutionTextures = shouldPreserveFullResolutionTextures();
+      const buildLod500k = !!generateLod500kInput?.checked;
       const optimizationSummary = {
         preserveFullResolutionTextures,
+        buildLod500k,
         textureResizeLimit: preserveFullResolutionTextures ? null : MAX_BROWSER_TEXTURE_DIMENSION,
         resizedTextures: false,
         resizedTextureCount: 0,
@@ -3950,117 +4336,289 @@
         },
         ktx2CandidateCount: 0,
         ktx2ConvertedCount: 0,
-        encodedTextures: []
+        encodedTextures: [],
+        stageTimings: {},
+        encoderBackends: [],
+        workerReuse: {
+          meshWorkerReused: false,
+          meshWorkerJobs: 0,
+          belowKtxReusedCount: 0,
+          belowKtxSpawnedCount: 0,
+          belowKtxPoolWarm: belowKtxWarmPool.length,
+        },
+        lod500k: null,
       };
 
-      if (hasTextures) {
-        ktx2Candidates = texturesList.filter((t) => {
-          const type = t.getMimeType();
-          return type && KTX2_SUPPORTED_MIME_TYPES.has(type);
-        });
-        optimizationSummary.ktx2CandidateCount = ktx2Candidates.length;
+      await yieldToBrowser();
+      resetOptimizeProgress();
+      setOptimizeProgress(0.02);
+      setProgress('Starting optimisation workers...');
 
-        setProgress('Checking texture dimensions...');
-        const resizeCheck = await inspectTextureResizeNeed(texturesList);
-        optimizationSummary.resizeCheck = resizeCheck;
-
-        if (resizeCheck.checked && resizeCheck.maxDimension) {
-          if (preserveFullResolutionTextures) {
-            setProgress(`Preserving full-resolution textures (max ${resizeCheck.maxDimension}px).`);
-          } else if (resizeCheck.needsDownscale) {
-            transforms.push({
-              label: `Downscaling textures to ${MAX_BROWSER_TEXTURE_DIMENSION}px...`,
-              transform: async (document) => {
-                const resizedCount = await downscaleTexturesSequentially(
-                  document.getRoot().listTextures(),
-                  MAX_BROWSER_TEXTURE_DIMENSION
-                );
-                optimizationSummary.resizedTextures = resizedCount > 0;
-                optimizationSummary.resizedTextureCount = resizedCount;
-              }
-            });
-          } else {
-            setProgress(`Texture cap is ${MAX_BROWSER_TEXTURE_DIMENSION}px; no downscale needed (max ${resizeCheck.maxDimension}px).`);
-          }
-          await yieldToBrowser();
-        }
+      if (meshWorkerBusy) {
+        disposeWarmMeshWorker();
       }
+      const { worker: meshWorker, reused: meshWorkerReused } = getWarmMeshWorker();
+      meshWorkerBusy = true;
+      const jobId = `opt-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+      const useBelow = canUseBelowKtx();
+      const isMobile = isMobileOrIOSBrowser();
+      const cores = navigator.hardwareConcurrency || 4;
+      let ktx2WallMs = 0;
+      let poolWorkers = 1;
+      lastBelowKtxPoolStats = { reusedCount: 0, spawnedCount: 0, poolWarm: belowKtxWarmPool.length };
 
-      // Step 7: Draco compression with 20-bit quantization (shell script lines 322-330)
-      transforms.push({
-        label: 'Applying 20-bit Draco compression...',
-        transform: draco({
-          method: 'sequential', // Preserves vertex order (important for multi-texture models)
-          encodeSpeed: 0,
-          decodeSpeed: 0,
-          quantizePosition: 20,
-          quantizeNormal: 20,
-          quantizeColor: 20,
-          quantizeTexcoord: 20,
-          quantizeGeneric: 20
-        })
-      });
+      try {
+        const result = await new Promise((resolve, reject) => {
+          let settled = false;
+          const finish = (ok, val) => {
+            if (settled) return;
+            settled = true;
+            if (ok) {
+              meshWorkerJobCount++;
+              parkWarmMeshWorker(meshWorker);
+              resolve(val);
+            } else {
+              disposeWarmMeshWorker();
+              reject(val);
+            }
+          };
 
-      let totalWorkUnits = transforms.length + ktx2Candidates.length + 1; // +1 for writeBinary
-      let completedUnits = 0;
-      setOptimizeProgress(0);
+          meshWorker.onerror = (event) => {
+            finish(false, new Error(event.message || 'Mesh worker crashed.'));
+          };
+          meshWorker.onmessageerror = () => {
+            finish(false, new Error('Unable to read mesh worker result.'));
+          };
 
-      // Apply non-KTX2 transforms first.
-      for (let stepIndex = 0; stepIndex < transforms.length; stepIndex++) {
-        const step = transforms[stepIndex];
-        setProgress(formatStepLabel(completedUnits + 1, totalWorkUnits, step.label));
-        await gltfDocument.transform(step.transform);
-        completedUnits++;
-        setOptimizeProgress(completedUnits / totalWorkUnits);
-        await yieldToBrowser();
-      }
+          meshWorker.onmessage = async (event) => {
+            const msg = event.data || {};
+            if (msg.id !== jobId) return;
 
-      // KTX2 conversion is done one texture at a time for better memory behavior and real progress.
-      // Dedup may have disposed textures from the original candidate list.
-      ktx2Candidates = root.listTextures().filter((texture) => KTX2_SUPPORTED_MIME_TYPES.has(texture.getMimeType()));
-      totalWorkUnits = transforms.length + ktx2Candidates.length + 1;
-      optimizationSummary.ktx2CandidateCount = ktx2Candidates.length;
-      if (ktx2Candidates.length > 0) {
-        const { convertedCount, encodedTextures } = await convertTexturesToKtx2Sequential(
-          gltfDocument,
-          {
-            isUASTC: false, // ETC1S mode
-            enableDebug: false,
-            generateMipmap: true,
-            qualityLevel: 64, // ETC1S quality level
-            compressionLevel: 2
-          },
-          ({ phase, current, completed, total, label, converted, skipReason }) => {
-            if (phase === 'start') {
-              const textureStepText = `Encoding texture ${current}/${total}: ${label}`;
-              setProgress(formatStepLabel(completedUnits + completed + 1, totalWorkUnits, textureStepText));
+            if (msg.type === 'progress') {
+              setProgress(msg.stage);
+              if (Number.isFinite(msg.fraction)) setOptimizeProgress(msg.fraction);
               return;
             }
-            const action = converted ? 'KTX2' : 'Skipped';
-            const suffix = converted ? label : `${label} (${skipReason})`;
-            const textureStepText = `${action} texture ${completed}/${total}: ${suffix}`;
-            setProgress(formatStepLabel(completedUnits + completed, totalWorkUnits, textureStepText));
-            setOptimizeProgress((completedUnits + completed) / totalWorkUnits);
-          },
-          ktx2Candidates
-        );
-        optimizationSummary.ktx2ConvertedCount = convertedCount;
-        optimizationSummary.encodedTextures = encodedTextures;
-        completedUnits += convertedCount;
-        setOptimizeProgress(completedUnits / totalWorkUnits);
+
+            if (msg.type === 'error') {
+              finish(false, new Error(msg.error || 'Mesh optimisation failed.'));
+              return;
+            }
+
+            if (msg.type === 'textures-ready') {
+              const extracted = msg.textures || [];
+              optimizationSummary.ktx2CandidateCount = extracted.length;
+              optimizationSummary.fixedMimeCount = msg.fixedMimeCount || 0;
+              if (extracted.length === 0) {
+                meshWorker.postMessage({ type: 'ktx2-ready', id: jobId, ktx2Map: {} });
+                return;
+              }
+              const tKtx0 = performance.now();
+              try {
+                let maxDim = 0;
+                let maxPixels = 0;
+                let needsBlockAlign = false;
+                const prepared = [];
+                for (const item of extracted) {
+                  const rawBytes = new Uint8Array(item.buffer);
+                  const { width, height } = await getImageDimensions(rawBytes, item.mimeType);
+                  const dim = Math.max(width, height);
+                  const px = width * height;
+                  if (dim > maxDim) maxDim = dim;
+                  if (px > maxPixels) maxPixels = px;
+                  if ((width % 4) !== 0 || (height % 4) !== 0) needsBlockAlign = true;
+
+                  if (preserveFullResolutionTextures) {
+                    if ((width % 4) !== 0 || (height % 4) !== 0) {
+                      throw new Error(`glTF KTX2 requires dimensions divisible by 4 for "${item.label}" (${width}x${height}).`);
+                    }
+                    if (px > MAX_SOURCE_PIXELS && !useBelow) {
+                      throw new Error(`"${item.label}" exceeds the browser encoder's 8192x8192-pixel budget. Use the CLI for this full-resolution texture; no pixels were resized.`);
+                    }
+                    prepared.push({ ...item, rawBytes, srcWidth: width, srcHeight: height, expectedWidth: width, expectedHeight: height, maxDimension: 0 });
+                  } else {
+                    const needsResize = dim > MAX_BROWSER_TEXTURE_DIMENSION;
+                    const scale = needsResize ? MAX_BROWSER_TEXTURE_DIMENSION / dim : 1;
+                    const targetW = needsResize ? Math.max(4, Math.round((width * scale) / 4) * 4) : width;
+                    const targetH = needsResize ? Math.max(4, Math.round((height * scale) / 4) * 4) : height;
+                    if (!needsResize && ((width % 4) !== 0 || (height % 4) !== 0)) {
+                      throw new Error(`glTF KTX2 requires dimensions divisible by 4 for "${item.label}" (${width}x${height}).`);
+                    }
+                    prepared.push({ ...item, rawBytes, srcWidth: width, srcHeight: height, expectedWidth: targetW, expectedHeight: targetH, maxDimension: needsResize ? MAX_BROWSER_TEXTURE_DIMENSION : 0 });
+                  }
+                }
+
+                optimizationSummary.resizeCheck = {
+                  checked: true,
+                  maxDimension: maxDim || null,
+                  maxPixels: maxPixels || null,
+                  needsDownscale: maxDim > MAX_BROWSER_TEXTURE_DIMENSION,
+                  needsWasmTexelDownscale: maxPixels > MAX_SOURCE_PIXELS,
+                  needsBlockAlign,
+                };
+
+                poolWorkers = isMobile
+                  ? 1
+                  : (maxPixels > 16 * 1024 * 1024
+                      ? Math.min(2, Math.max(1, cores - 2))
+                      : Math.min(4, Math.max(1, cores - 2)));
+
+                let encodedResults;
+                if (useBelow) {
+                  try {
+                    const tasks = prepared.map((t) => ({
+                      imageBytes: t.rawBytes,
+                      options: {
+                        mimeType: t.mimeType,
+                        isInputSRGB: t.isSRGB,
+                        qualityLevel: t.isSRGB ? 64 : 128,
+                        effort: t.isSRGB ? 0 : 1,
+                        maxDimension: t.maxDimension,
+                        useWebGPU: true,
+                      },
+                      onStart: () => setProgress(`Encoding texture: ${t.label}...`),
+                      onDone: (_res, doneCount) => setProgress(`KTX2 texture ${doneCount}/${prepared.length}: ${t.label}`),
+                    }));
+                    encodedResults = await runBelowKtxPool(tasks, poolWorkers);
+                  } catch (err) {
+                    if (isNonFallbackTextureError(err?.message)) throw err;
+                    console.warn('[below-optimiser] BelowKTX failed, falling back to Basis 2.5:', err);
+                    encodedResults = null;
+                  }
+                }
+
+                if (!encodedResults) {
+                  let fallbackBytesByIndex = null;
+                  if (prepared.some((t) => !t.rawBytes || t.rawBytes.byteLength === 0)) {
+                    setProgress('Preparing fallback texture encoder...');
+                    fallbackBytesByIndex = await extractTexturesForFallback(arrayBuffer);
+                  }
+                  encodedResults = [];
+                  for (let i = 0; i < prepared.length; i++) {
+                    const t = prepared[i];
+                    let inputBytes = (t.rawBytes && t.rawBytes.byteLength > 0)
+                      ? t.rawBytes
+                      : fallbackBytesByIndex?.[t.texIndex];
+                    if (!inputBytes || inputBytes.byteLength === 0) {
+                      throw new Error(`Missing source bytes for fallback KTX2 encoding of "${t.label}".`);
+                    }
+                    if (t.maxDimension > 0) {
+                      const bmp = await createImageBitmap(new Blob([inputBytes], { type: t.mimeType }), { colorSpaceConversion: 'none', premultiplyAlpha: 'none' });
+                      const c = new OffscreenCanvas(t.expectedWidth, t.expectedHeight);
+                      const ctx = c.getContext('2d');
+                      ctx.imageSmoothingQuality = 'high';
+                      ctx.drawImage(bmp, 0, 0, t.expectedWidth, t.expectedHeight);
+                      bmp.close();
+                      inputBytes = new Uint8Array(await (await c.convertToBlob({ type: 'image/png' })).arrayBuffer());
+                      c.width = c.height = 1;
+                    }
+                    const ktx2Data = await encodeTextureToKtx2InWorker(inputBytes, {
+                      isUASTC: false, enableDebug: false, generateMipmap: true,
+                      qualityLevel: t.isSRGB ? 64 : 128, compressionLevel: 2,
+                      isInputSRGB: t.isSRGB, isSetKTX2SRGBTransferFunc: t.isSRGB, isPerceptual: t.isSRGB,
+                    });
+                    encodedResults.push({ ktx2Data, diagnostics: { backend: 'basis25-fallback', resized: t.maxDimension > 0 } });
+                  }
+                }
+
+                const ktx2Map = {};
+                const transferList = [];
+                const backendsSet = new Set();
+                let resizedCount = 0;
+                for (let i = 0; i < prepared.length; i++) {
+                  const t = prepared[i];
+                  const { ktx2Data, diagnostics } = encodedResults[i];
+                  const container = readKtx2(ktx2Data);
+                  const expectedLevels = Math.floor(Math.log2(Math.max(t.expectedWidth, t.expectedHeight))) + 1;
+                  if (container.pixelWidth !== t.expectedWidth || container.pixelHeight !== t.expectedHeight ||
+                      container.levels.length !== expectedLevels || container.levels.some((level) => !level.levelData.byteLength)) {
+                    throw new Error(`KTX2 validation failed for "${t.label}": expected ${t.expectedWidth}x${t.expectedHeight} (${expectedLevels} mips), got ${container.pixelWidth}x${container.pixelHeight} (${container.levels.length} mips).`);
+                  }
+                  if (t.maxDimension > 0 || diagnostics?.resized) resizedCount++;
+                  if (diagnostics?.backend) backendsSet.add(diagnostics.backend);
+                  optimizationSummary.encodedTextures.push({
+                    label: t.label,
+                    width: container.pixelWidth,
+                    height: container.pixelHeight,
+                    levels: container.levels.length,
+                    bytes: ktx2Data.byteLength,
+                    backend: diagnostics?.backend || 'unknown',
+                    totalMs: diagnostics?.totalMs ?? null,
+                    heapMiB: diagnostics?.heapCapacityBytes ? Math.round(diagnostics.heapCapacityBytes / 1048576) : null,
+                  });
+                  const exactBuf = ktx2Data.byteOffset === 0 && ktx2Data.byteLength === ktx2Data.buffer.byteLength
+                    ? ktx2Data.buffer
+                    : ktx2Data.slice().buffer;
+                  ktx2Map[t.texIndex] = exactBuf;
+                  transferList.push(exactBuf);
+                }
+                if (resizedCount > 0) {
+                  optimizationSummary.resizedTextures = true;
+                  optimizationSummary.resizedTextureCount = resizedCount;
+                }
+                optimizationSummary.encoderBackends = Array.from(backendsSet);
+                optimizationSummary.ktx2ConvertedCount = prepared.length;
+                ktx2WallMs = Math.round(performance.now() - tKtx0);
+                meshWorker.postMessage({ type: 'ktx2-ready', id: jobId, ktx2Map }, transferList);
+              } catch (err) {
+                const message = err instanceof Error ? err.message : String(err);
+                try { meshWorker.postMessage({ type: 'ktx2-ready', id: jobId, error: message }); } catch { /* ignore */ }
+                finish(false, err instanceof Error ? err : new Error(message));
+              }
+              return;
+            }
+
+            if (msg.type === 'done') {
+              finish(true, msg);
+            }
+          };
+
+          // Single copy keeps originalArrayBuffer intact for Before/After toggle & re-optimise;
+          // ownership transfers zero-copy into the warm mesh worker.
+          const copyForWorker = arrayBuffer.slice(0);
+          meshWorker.postMessage(
+            { type: 'optimize', id: jobId, glbBuffer: copyForWorker, targetPolygons: 1200000, buildLod500k },
+            [copyForWorker]
+          );
+        });
+
+        optimizationSummary.workerReuse = {
+          meshWorkerReused,
+          meshWorkerJobs: meshWorkerJobCount,
+          belowKtxReusedCount: lastBelowKtxPoolStats.reusedCount,
+          belowKtxSpawnedCount: lastBelowKtxPoolStats.spawnedCount,
+          belowKtxPoolWarm: lastBelowKtxPoolStats.poolWarm,
+        };
+        optimizationSummary.stageTimings = {
+          readMs: result.stats.readMs,
+          dedupMs: result.stats.dedupMs,
+          weldMs: result.stats.weldMs,
+          joinMs: result.stats.joinMs,
+          simplifyMs: result.stats.simplifyMs,
+          snapshotMs: result.stats.snapshotMs,
+          meshMs: result.stats.meshMs,
+          ktx2Ms: ktx2WallMs,
+          waitKtx2Ms: result.stats.waitKtx2Ms,
+          writeMs: result.stats.writeMs,
+          workerTotalMs: result.stats.workerTotalMs,
+          totalMs: Math.round(performance.now() - pipelineStart),
+          workers: poolWorkers,
+          fixedMimeCount: result.stats.fixedMimeCount || 0,
+          simplifyCrossPage: result.stats.simplifyCrossPage || 0,
+          polysInitial: result.stats.polysInitial,
+          polysAfter: result.stats.polysAfter,
+        };
+        optimizationSummary.lod500k = result.lod500kInfo || null;
+        setOptimizeProgress(1);
+        setProgress(null);
+        return {
+          buffer: result.glbBuffer,
+          buffer500k: result.glb500kBuffer || null,
+          summary: optimizationSummary,
+        };
+      } finally {
+        meshWorkerBusy = false;
       }
-
-      // Write final GLB
-      setProgress(formatStepLabel(completedUnits + 1, totalWorkUnits, 'Writing GLB...'));
-      const optimizedGlb = await io.writeBinary(gltfDocument);
-      completedUnits++;
-      setOptimizeProgress(completedUnits / totalWorkUnits);
-
-      setProgress(null);
-      return {
-        buffer: optimizedGlb.buffer,
-        summary: optimizationSummary
-      };
     }
 
     async function runOptimization() {
@@ -4081,7 +4639,7 @@
       showOptimizeOverlay(true);
       setOptimizeOverlayMode('progress');
       setOptimizeStatus('Optimising model');
-      setOptimizeWarningVisible(true);
+      setOptimizeWarningVisible(false);
       setProgress('Preparing optimisation...');
       await maybeAcquireWakeLock();
       setBeforeUnloadGuard(true);
@@ -4091,8 +4649,10 @@
         await commitPendingScaleToBuffers();
         const result = await optimizeModel(originalArrayBuffer);
         optimizedArrayBuffer = result.buffer;
+        optimized500kArrayBuffer = result.buffer500k || null;
         if (new URLSearchParams(location.search).get('test') === '1') {
           window.__belowOptimiserTestOutput = optimizedArrayBuffer;
+          window.__belowOptimiserTestOutput500k = optimized500kArrayBuffer;
         }
         lastOptimizationSummary = result.summary || null;
         window.__belowOptimiserLastSummary = lastOptimizationSummary;
@@ -4221,6 +4781,280 @@
       URL.revokeObjectURL(url);
     }
 
+    function download500k() {
+      if (!optimized500kArrayBuffer) return;
+      const blob = new Blob([optimized500kArrayBuffer], { type: 'model/gltf-binary' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      const baseName = originalFileName.replace(/\.(glb|gltf|obj|fbx)$/i, '');
+      a.download = `${baseName}-500k-belowjs.glb`;
+      a.click();
+      URL.revokeObjectURL(url);
+    }
+
+    async function run3tzExport() {
+      if (!originalArrayBuffer || isOptimizing || isExporting3tz || isImporting || isPreparingPreview) return;
+      if (isOrientationEditMode) {
+        const orientationApplied = await applyOrientationEdits();
+        if (!orientationApplied) return;
+      }
+
+      isExporting3tz = true;
+      optimizationError = '';
+      window.__belowOptimiserLastError = null;
+      const exportStart = performance.now();
+      const preserveFullResolutionTextures = shouldPreserveFullResolutionTextures();
+      const { key: presetKey, dracoOptions } = getSelected3tzPreset();
+      const useBelow = canUseBelowKtx();
+      const isMobile = isMobileOrIOSBrowser();
+      const cores = navigator.hardwareConcurrency || 4;
+
+      updateModelStatus();
+      if (export3tzBtn) {
+        export3tzBtn.disabled = true;
+        export3tzBtn.textContent = 'Exporting...';
+      }
+      resetOptimizeProgress();
+      showOptimizeOverlay(true);
+      setOptimizeOverlayMode('progress');
+      setOptimizeStatus('Exporting 3D Tiles (.3tz)');
+      setOptimizeWarningVisible(false);
+      setProgress('Reading model for tiling...');
+      setOptimizeProgress(0.02);
+      await maybeAcquireWakeLock();
+      setBeforeUnloadGuard(true);
+      await yieldToBrowser();
+
+      let doc = null;
+      try {
+        await commitPendingScaleToBuffers();
+        const readIO = await initReadOnlyIO();
+        doc = await readIO.readBinary(new Uint8Array(originalArrayBuffer));
+        const textures = doc.getRoot().listTextures();
+        normalizeTextureMimeTypes(textures);
+
+        // Pass already-valid KTX 2.0 textures straight through with ZERO re-encoding.
+        // Encode PNG/JPEG/WebP textures via the warm BelowKTX worker pool.
+        const ktx2Map = {};
+        const toEncode = [];
+        const texPlaceholder = new Uint8Array([0]);
+        let ktx2PassedThrough = 0;
+        let maxPixels = 0;
+        for (let texIndex = 0; texIndex < textures.length; texIndex++) {
+          const tex = textures[texIndex];
+          const img = tex.getImage();
+          if (!img || img.byteLength === 0) continue;
+          const mimeType = detectImageMimeType(img) || tex.getMimeType() || '';
+          if (mimeType === 'image/ktx2') {
+            ktx2PassedThrough++;
+            continue;
+          }
+          if (!KTX2_SUPPORTED_MIME_TYPES.has(mimeType)) continue;
+          const label = tex.getName() || tex.getURI() || `texture_${texIndex + 1}`;
+          const isSRGB = getTextureColorSpace(tex) === 'srgb';
+          const { width, height } = await getImageDimensions(img, mimeType);
+          const dim = Math.max(width, height);
+          const px = width * height;
+          if (px > maxPixels) maxPixels = px;
+          if (preserveFullResolutionTextures) {
+            if ((width % 4) !== 0 || (height % 4) !== 0) {
+              throw new Error(`glTF KTX2 requires dimensions divisible by 4 for "${label}" (${width}x${height}).`);
+            }
+            if (px > MAX_SOURCE_PIXELS && !useBelow) {
+              throw new Error(`"${label}" exceeds the browser encoder's 8192x8192-pixel budget. Use the CLI for this full-resolution texture.`);
+            }
+            toEncode.push({ tex, texIndex, label, mimeType, isSRGB, rawBytes: img.slice(), expectedWidth: width, expectedHeight: height, maxDimension: 0 });
+            // Release source PNG/JPEG bytes from doc early; fallback re-reads originalArrayBuffer if needed.
+            tex.setImage(texPlaceholder);
+          } else {
+            const needsResize = dim > MAX_BROWSER_TEXTURE_DIMENSION;
+            const scale = needsResize ? MAX_BROWSER_TEXTURE_DIMENSION / dim : 1;
+            const targetW = needsResize ? Math.max(4, Math.round((width * scale) / 4) * 4) : width;
+            const targetH = needsResize ? Math.max(4, Math.round((height * scale) / 4) * 4) : height;
+            if (!needsResize && ((width % 4) !== 0 || (height % 4) !== 0)) {
+              throw new Error(`glTF KTX2 requires dimensions divisible by 4 for "${label}" (${width}x${height}).`);
+            }
+            toEncode.push({ tex, texIndex, label, mimeType, isSRGB, rawBytes: img.slice(), expectedWidth: targetW, expectedHeight: targetH, maxDimension: needsResize ? MAX_BROWSER_TEXTURE_DIMENSION : 0 });
+            tex.setImage(texPlaceholder);
+          }
+        }
+
+        const hasEncodeWork = toEncode.length > 0;
+        if (hasEncodeWork) {
+          setProgress(`Encoding ${toEncode.length} texture(s) with BelowKTX...`);
+          setOptimizeProgress(0.06);
+          const poolWorkers = isMobile
+            ? 1
+            : (maxPixels > 16 * 1024 * 1024
+                ? Math.min(2, Math.max(1, cores - 2))
+                : Math.min(4, Math.max(1, cores - 2)));
+
+          let encodedResults = null;
+          if (useBelow) {
+            try {
+              const tasks = toEncode.map((t) => ({
+                imageBytes: t.rawBytes,
+                options: {
+                  mimeType: t.mimeType,
+                  isInputSRGB: t.isSRGB,
+                  qualityLevel: t.isSRGB ? 64 : 128,
+                  effort: t.isSRGB ? 0 : 1,
+                  maxDimension: t.maxDimension,
+                  useWebGPU: true,
+                },
+                onStart: () => setProgress(`Encoding KTX2: ${t.label}...`),
+                onDone: (_res, doneCount) => {
+                  setProgress(`KTX2 texture ${doneCount}/${toEncode.length}: ${t.label}`);
+                  setOptimizeProgress(0.06 + (doneCount / toEncode.length) * 0.22);
+                },
+              }));
+              encodedResults = await runBelowKtxPool(tasks, poolWorkers);
+            } catch (err) {
+              if (isNonFallbackTextureError(err?.message)) throw err;
+              console.warn('[below-optimiser] BelowKTX failed during .3tz export, falling back to Basis 2.5:', err);
+              encodedResults = null;
+            }
+          }
+
+          if (!encodedResults) {
+            let fallbackBytesByIndex = null;
+            if (toEncode.some((t) => !t.rawBytes || t.rawBytes.byteLength === 0)) {
+              const fallbackDoc = await readIO.readBinary(new Uint8Array(originalArrayBuffer));
+              normalizeTextureMimeTypes(fallbackDoc.getRoot().listTextures());
+              fallbackBytesByIndex = fallbackDoc.getRoot().listTextures().map((tex) => {
+                const img = tex.getImage();
+                return img ? img.slice() : null;
+              });
+            }
+            encodedResults = [];
+            for (let i = 0; i < toEncode.length; i++) {
+              const t = toEncode[i];
+              let inputBytes = (t.rawBytes && t.rawBytes.byteLength > 0)
+                ? t.rawBytes
+                : fallbackBytesByIndex?.[t.texIndex];
+              if (!inputBytes || inputBytes.byteLength === 0) {
+                throw new Error(`Missing source bytes for fallback KTX2 encoding of "${t.label}".`);
+              }
+              if (t.maxDimension > 0) {
+                const bmp = await createImageBitmap(new Blob([inputBytes], { type: t.mimeType }), { colorSpaceConversion: 'none', premultiplyAlpha: 'none' });
+                const c = new OffscreenCanvas(t.expectedWidth, t.expectedHeight);
+                const ctx = c.getContext('2d');
+                ctx.imageSmoothingQuality = 'high';
+                ctx.drawImage(bmp, 0, 0, t.expectedWidth, t.expectedHeight);
+                bmp.close();
+                inputBytes = new Uint8Array(await (await c.convertToBlob({ type: 'image/png' })).arrayBuffer());
+                c.width = c.height = 1;
+              }
+              const ktx2Data = await encodeTextureToKtx2InWorker(inputBytes, {
+                isUASTC: false, enableDebug: false, generateMipmap: true,
+                qualityLevel: t.isSRGB ? 64 : 128, compressionLevel: 2,
+                isInputSRGB: t.isSRGB, isSetKTX2SRGBTransferFunc: t.isSRGB, isPerceptual: t.isSRGB,
+              });
+              encodedResults.push({ ktx2Data, diagnostics: { backend: 'basis25-fallback' } });
+              setOptimizeProgress(0.06 + ((i + 1) / toEncode.length) * 0.22);
+            }
+          }
+
+          for (let i = 0; i < toEncode.length; i++) {
+            const t = toEncode[i];
+            const { ktx2Data } = encodedResults[i];
+            const container = readKtx2(ktx2Data);
+            const expectedLevels = Math.floor(Math.log2(Math.max(t.expectedWidth, t.expectedHeight))) + 1;
+            if (container.pixelWidth !== t.expectedWidth || container.pixelHeight !== t.expectedHeight ||
+                container.levels.length !== expectedLevels || container.levels.some((level) => !level.levelData.byteLength)) {
+              throw new Error(`KTX2 validation failed for "${t.label}": expected ${t.expectedWidth}x${t.expectedHeight} (${expectedLevels} mips), got ${container.pixelWidth}x${container.pixelHeight} (${container.levels.length} mips).`);
+            }
+            ktx2Map[t.texIndex] = ktx2Data;
+          }
+        }
+
+        const baseFraction = hasEncodeWork ? 0.30 : 0.08;
+        const pool = getWarmTileWorkerPool();
+        const res = await buildTileset3tz(
+          doc,
+          { Document, io: readIO, KHRTextureBasisu },
+          {
+            tileWorkerPool: pool,
+            maxLeafTriangles: 200000,
+            branchFactor: 4,
+            textureMode: 'external',
+            ktx2Map,
+            dracoOptions,
+            outputMode: 'chunks',
+            onProgress: (stage, frac) => {
+              setProgress(stage || 'Building 3D Tiles...');
+              if (Number.isFinite(frac)) {
+                setOptimizeProgress(baseFraction + Math.min(1, Math.max(0, frac)) * (1 - baseFraction));
+              }
+            },
+          }
+        );
+        doc = null;
+
+        const blob = new Blob(res.chunks, { type: 'application/octet-stream' });
+        res.chunks = null;
+        if (new URLSearchParams(location.search).get('test') === '1') {
+          window.__belowOptimiserTestOutput3tz = blob;
+        }
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        const baseName = originalFileName.replace(/\.(glb|gltf|obj|fbx)$/i, '');
+        a.download = `${baseName}.3tz`;
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(url), 10000);
+
+        const totalMs = Math.round(performance.now() - exportStart);
+        window.__belowOptimiserLast3tzSummary = {
+          ...res.stats,
+          totalBytes: res.totalBytes,
+          preset: presetKey,
+          ktx2Encoded: toEncode.length,
+          ktx2PassedThrough,
+          totalMs,
+        };
+        setOptimizeProgress(1);
+        showStatusMessage(
+          `3D Tiles ready in ${formatElapsed(totalMs)} (${res.stats.tileCount} tiles, ${(res.totalBytes / 1048576).toFixed(1)} MB).`,
+          false
+        );
+      } catch (err) {
+        console.error('3D Tiles (.3tz) export failed:', err);
+        disposeWarmTileWorkerPool();
+        window.__belowOptimiserLastError = {
+          message: err instanceof Error ? err.message : String(err),
+          stack: err instanceof Error ? err.stack : '',
+          stage: 'tiles3d-export',
+        };
+        showStatusMessage(`3D Tiles export failed: ${err instanceof Error ? err.message : String(err)}`, true);
+      } finally {
+        doc = null;
+        isExporting3tz = false;
+        setBeforeUnloadGuard(false);
+        await releaseWakeLock();
+        showOptimizeOverlay(false);
+        setOptimizeWarningVisible(false);
+        setProgress(null);
+        if (export3tzBtn) {
+          export3tzBtn.disabled = !originalArrayBuffer || isOptimizing;
+          export3tzBtn.textContent = 'Export .3tz';
+        }
+        if (tiles3dPresetSelect) {
+          tiles3dPresetSelect.disabled = !originalArrayBuffer || isOptimizing;
+        }
+        if (optimiseBtn) {
+          optimiseBtn.disabled = isOptimizing;
+        }
+        if (preserveFullResTexturesInput) {
+          preserveFullResTexturesInput.disabled = !originalArrayBuffer || isOptimizing;
+        }
+        if (generateLod500kInput) {
+          generateLod500kInput.disabled = !originalArrayBuffer || isOptimizing;
+        }
+      }
+    }
+
     async function handleTexturePolicyChange() {
       if (!originalArrayBuffer || isOptimizing) {
         updateModelStatus();
@@ -4230,9 +5064,11 @@
 
       if (optimizedArrayBuffer) {
         optimizedArrayBuffer = null;
+        optimized500kArrayBuffer = null;
         lastOptimizationSummary = null;
         window.__belowOptimiserLastSummary = null;
         window.__belowOptimiserTestOutput = null;
+        window.__belowOptimiserTestOutput500k = null;
         requiresReoptimisation = true;
         if (isShowingOptimized) {
           isShowingOptimized = false;
@@ -4248,6 +5084,16 @@
     downloadBtn.addEventListener('click', () => {
       downloadOptimized();
     });
+    if (download500kBtn) {
+      download500kBtn.addEventListener('click', download500k);
+    }
+    if (export3tzBtn) {
+      export3tzBtn.addEventListener('click', () => {
+        run3tzExport().catch((err) => {
+          console.error('3D Tiles export error:', err);
+        });
+      });
+    }
     viewToggle.addEventListener('click', toggleView);
     applyScaleBtn.addEventListener('click', applyScaleFactor);
     orientationToggleBtn.addEventListener('click', async () => {
@@ -4265,6 +5111,11 @@
         console.error('Failed to update texture policy:', err);
       });
     });
+    if (generateLod500kInput) {
+      generateLod500kInput.addEventListener('change', () => {
+        updateModelStatus();
+      });
+    }
 
     function isEditableShortcutTarget(target) {
       const tagName = target?.tagName?.toLowerCase?.();
@@ -4390,10 +5241,12 @@
       window.__belowOptimiserLastError = null;
       window.__belowOptimiserLastWorkerResult = null;
       window.__belowOptimiserTestOutput = null;
+      window.__belowOptimiserTestOutput500k = null;
       window.__belowOptimiserPreviewPreparation = null;
       setOrientationEditMode(false);
       originalArrayBuffer = null;
       optimizedArrayBuffer = null;
+      optimized500kArrayBuffer = null;
       isShowingOptimized = false;
       hasNewTextures = false;
       hasScaleAdjustments = false;
@@ -4425,6 +5278,11 @@
       optimiseBtn.disabled = false;
       optimiseBtn.style.display = 'block';
       downloadBtn.style.display = 'none';
+      if (download500kBtn) download500kBtn.style.display = 'none';
+      if (lod500kControls) lod500kControls.style.display = 'none';
+      if (tiles3dControls) tiles3dControls.style.display = 'none';
+      window.__belowOptimiserLast3tzSummary = null;
+      window.__belowOptimiserTestOutput3tz = null;
       if (optimiseSection) {
         optimiseSection.style.display = 'none';
         optimiseSection.open = true;
@@ -4930,6 +5788,8 @@
         lastOptimizationSummary = null;
         if (hadOptimizedVariant || requiresReoptimisation) {
           optimizedArrayBuffer = null;
+          optimized500kArrayBuffer = null;
+          window.__belowOptimiserTestOutput500k = null;
           isShowingOptimized = false;
           requiresReoptimisation = true;
         }
@@ -5053,6 +5913,9 @@
         // Store original for optimization
         originalArrayBuffer = arrayBuffer;
         lastBlobSize = arrayBuffer.byteLength;
+        if (optimiseSection) {
+          optimiseSection.open = true;
+        }
 
         // Model buffer is valid even if preview fails.
         emptyState.style.display = 'none';
@@ -5077,8 +5940,6 @@
 
     async function loadModelFromQueryParam() {
       const params = new URLSearchParams(window.location.search);
-      const modelParam = params.get('model');
-      if (!modelParam) return;
 
       const textureSizeParam = (params.get('textureSize') || params.get('textures') || '').trim().toLowerCase();
       if (preserveFullResTexturesInput) {
@@ -5088,6 +5949,12 @@
           preserveFullResTexturesInput.checked = false;
         }
       }
+      if (generateLod500kInput && (params.get('lod500k') === '1' || params.get('lod500k') === 'true')) {
+        generateLod500kInput.checked = true;
+      }
+
+      const modelParam = params.get('model');
+      if (!modelParam) return;
 
       const modelUrl = new URL(modelParam, window.location.href);
       if (modelUrl.origin !== window.location.origin) {
