@@ -1,0 +1,10 @@
+[package]
+name = "below-simplify"
+version = "0.1.0"
+edition = "2021"
+description = "High-performance pure-Rust QEM mesh simplifier with attribute quadrics, seam preservation, and parallel divide-and-conquer"
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]

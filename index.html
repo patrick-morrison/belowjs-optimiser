@@ -890,10 +890,12 @@
           <label class="tiles3d-label" for="tiles3dPreset">3D Tiles (.3tz)</label>
           <div class="tiles3d-row">
             <select class="scale-input" id="tiles3dPreset"
-              title="Draco compression preset for 3D Tiles 1.1 (.3tz) export">
-              <option value="balanced" selected>Balanced (16/12/14)</option>
-              <option value="compact">Compact (14/10/14)</option>
-              <option value="exact20">Exact 20-bit</option>
+              title="Geometry compression codec/preset for 3D Tiles 1.1 (.3tz) export">
+              <option value="meshopt" selected>Meshopt — Quest &lt;1ms (Recommended)</option>
+              <option value="balanced">Draco Balanced (16/12/14)</option>
+              <option value="compact">Draco Compact (14/10/14)</option>
+              <option value="quantized">Quantized Raw — 0ms GPU</option>
+              <option value="exact">Draco Exact (20-bit)</option>
             </select>
             <button class="action-btn secondary" id="export3tzBtn" type="button"
               title="Export a 3D Tiles 1.1 (.3tz) archive with shared KTX2 textures">Export .3tz</button>
@@ -4244,20 +4246,36 @@
       }
     }
 
-    // Dedicated warm mesh worker pipeline (joint multi-page simplify + Draco + dual 1.2M/500K export)
-    // running concurrently with the warm BelowKTX worker pool — 100% off the main UI thread!
+    // Dedicated warm worker pipeline: defaults to 100% pure-Rust `browser/below-wasm-worker.js`
+    // (zero CDN imports!) when WASM SIMD128 is available, with automatic fallback to `mesh-worker.js`.
+    const BELOW_WASM_WORKER_URL = new URL('./browser/below-wasm-worker.js?v=below-wasm-20261226', window.location.href).href;
     const MESH_WORKER_URL = new URL('./browser/mesh-worker.js?v=belowktx-20261225c', window.location.href).href;
+    let belowWasmDisabled = false;
     let warmMeshWorker = null;
+    let warmMeshWorkerKind = null;
     let meshWorkerBusy = false;
     let meshWorkerJobCount = 0;
 
+    function canUseBelowWasm() {
+      return !belowWasmDisabled && canUseBelowKtx();
+    }
+
+    function isBelowWasmLoadError(err) {
+      const msg = String(err?.message || err || '');
+      return /Failed to fetch below\.wasm|CompileError|WebAssembly\.instantiate|LinkError/i.test(msg);
+    }
+
     function getWarmMeshWorker() {
-      if (warmMeshWorker) {
-        return { worker: warmMeshWorker, reused: true };
+      const desiredKind = canUseBelowWasm() ? 'below-wasm' : 'mesh-worker';
+      if (warmMeshWorker && warmMeshWorkerKind === desiredKind) {
+        return { worker: warmMeshWorker, reused: true, kind: desiredKind };
       }
-      warmMeshWorker = new Worker(MESH_WORKER_URL, { type: 'module' });
+      if (warmMeshWorker) disposeWarmMeshWorker();
+      const url = desiredKind === 'below-wasm' ? BELOW_WASM_WORKER_URL : MESH_WORKER_URL;
+      warmMeshWorker = new Worker(url, { type: 'module' });
+      warmMeshWorkerKind = desiredKind;
       meshWorkerJobCount = 0;
-      return { worker: warmMeshWorker, reused: false };
+      return { worker: warmMeshWorker, reused: false, kind: desiredKind };
     }
 
     function parkWarmMeshWorker(worker) {
@@ -4278,7 +4296,48 @@
         warmMeshWorker.terminate();
       } catch { /* ignore */ }
       warmMeshWorker = null;
+      warmMeshWorkerKind = null;
       meshWorkerJobCount = 0;
+    }
+
+    const belowWasmTilePool = [];
+
+    function getBelowWasmTilePoolSize() {
+      return isMobileOrIOSBrowser()
+        ? 1
+        : Math.min(8, Math.max(2, (navigator.hardwareConcurrency || 4) - 1));
+    }
+
+    function ensureBelowWasmTilePool(targetSize) {
+      while (belowWasmTilePool.length > targetSize) {
+        const w = belowWasmTilePool.pop();
+        try { w.terminate(); } catch { /* ignore */ }
+      }
+      while (belowWasmTilePool.length < targetSize) {
+        belowWasmTilePool.push(new Worker(BELOW_WASM_WORKER_URL, { type: 'module' }));
+      }
+      return belowWasmTilePool;
+    }
+
+    function clearBelowWasmTilePoolMeta() {
+      for (const w of belowWasmTilePool) {
+        w.onmessage = null;
+        w.onmessageerror = null;
+        w.onerror = null;
+        try { w.postMessage({ type: 'tile-clear-meta' }); } catch { /* ignore */ }
+      }
+    }
+
+    function disposeBelowWasmTilePool() {
+      while (belowWasmTilePool.length > 0) {
+        const w = belowWasmTilePool.pop();
+        try {
+          w.onmessage = null;
+          w.onerror = null;
+          w.onmessageerror = null;
+          w.terminate();
+        } catch { /* ignore */ }
+      }
     }
 
     const TILES3D_WORKER_URL = new URL('./browser/tiles3d-worker.js?v=belowktx-20261225', window.location.href).href;
@@ -4304,15 +4363,19 @@
     }
 
     function getSelected3tzPreset() {
-      const value = tiles3dPresetSelect?.value || 'balanced';
-      if (value === 'compact') return { key: 'compact', dracoOptions: DRACO_PRESET_3TZ_COMPACT };
-      if (value === 'exact20') return { key: 'exact20', dracoOptions: DRACO_PRESET_20BIT_EB };
-      return { key: 'balanced', dracoOptions: DRACO_PRESET_3TZ_BALANCED };
+      const value = tiles3dPresetSelect?.value || 'meshopt';
+      if (value === 'meshopt') return { key: 'meshopt', wasmCodec: 1, dracoOptions: DRACO_PRESET_3TZ_BALANCED };
+      if (value === 'balanced') return { key: 'balanced', wasmCodec: 3, dracoOptions: DRACO_PRESET_3TZ_BALANCED };
+      if (value === 'compact') return { key: 'compact', wasmCodec: 4, dracoOptions: DRACO_PRESET_3TZ_COMPACT };
+      if (value === 'quantized') return { key: 'quantized', wasmCodec: 2, dracoOptions: DRACO_PRESET_3TZ_BALANCED };
+      if (value === 'exact' || value === 'exact20') return { key: 'exact', wasmCodec: 5, dracoOptions: DRACO_PRESET_20BIT_EB };
+      return { key: 'meshopt', wasmCodec: 1, dracoOptions: DRACO_PRESET_3TZ_BALANCED };
     }
 
     window.addEventListener('pagehide', () => {
       disposeWarmMeshWorker();
       disposeBelowKtxPool();
+      disposeBelowWasmTilePool();
       disposeWarmTileWorkerPool();
     });
 
@@ -4357,7 +4420,7 @@
       if (meshWorkerBusy) {
         disposeWarmMeshWorker();
       }
-      const { worker: meshWorker, reused: meshWorkerReused } = getWarmMeshWorker();
+      const { worker: meshWorker, reused: meshWorkerReused, kind: meshWorkerKind } = getWarmMeshWorker();
       meshWorkerBusy = true;
       const jobId = `opt-${Date.now()}-${Math.random().toString(16).slice(2)}`;
       const useBelow = canUseBelowKtx();
@@ -4583,6 +4646,7 @@
         });
 
         optimizationSummary.workerReuse = {
+          engine: result.stats.engine || meshWorkerKind,
           meshWorkerReused,
           meshWorkerJobs: meshWorkerJobCount,
           belowKtxReusedCount: lastBelowKtxPoolStats.reusedCount,
@@ -4590,6 +4654,7 @@
           belowKtxPoolWarm: lastBelowKtxPoolStats.poolWarm,
         };
         optimizationSummary.stageTimings = {
+          engine: result.stats.engine || meshWorkerKind,
           readMs: result.stats.readMs,
           dedupMs: result.stats.dedupMs,
           weldMs: result.stats.weldMs,
@@ -4616,6 +4681,15 @@
           buffer500k: result.glb500kBuffer || null,
           summary: optimizationSummary,
         };
+      } catch (err) {
+        if (meshWorkerKind === 'below-wasm' && isBelowWasmLoadError(err) && !belowWasmDisabled) {
+          console.warn('[below-optimiser] below.wasm unavailable, falling back to JS mesh-worker:', err);
+          belowWasmDisabled = true;
+          disposeWarmMeshWorker();
+          meshWorkerBusy = false;
+          return optimizeModel(arrayBuffer);
+        }
+        throw err;
       } finally {
         meshWorkerBusy = false;
       }
@@ -4793,6 +4867,417 @@
       URL.revokeObjectURL(url);
     }
 
+    async function encodeExtractedFor3tz(extracted, { sourceGlbBuffer, preserveFullResolutionTextures, useBelow, isMobile, cores, onProgress }) {
+      const ktx2Map = {};
+      const transferList = [];
+      if (!extracted || extracted.length === 0) {
+        return { ktx2Map, transferList, encodedCount: 0 };
+      }
+
+      let maxPixels = 0;
+      const prepared = [];
+      for (const item of extracted) {
+        const rawBytes = new Uint8Array(item.buffer);
+        const { width, height } = await getImageDimensions(rawBytes, item.mimeType);
+        const dim = Math.max(width, height);
+        const px = width * height;
+        if (px > maxPixels) maxPixels = px;
+        if (preserveFullResolutionTextures) {
+          if ((width % 4) !== 0 || (height % 4) !== 0) {
+            throw new Error(`glTF KTX2 requires dimensions divisible by 4 for "${item.label}" (${width}x${height}).`);
+          }
+          if (px > MAX_SOURCE_PIXELS && !useBelow) {
+            throw new Error(`"${item.label}" exceeds the browser encoder's 8192x8192-pixel budget. Use the CLI for this full-resolution texture.`);
+          }
+          prepared.push({ ...item, rawBytes, expectedWidth: width, expectedHeight: height, maxDimension: 0 });
+        } else {
+          const needsResize = dim > MAX_BROWSER_TEXTURE_DIMENSION;
+          const scale = needsResize ? MAX_BROWSER_TEXTURE_DIMENSION / dim : 1;
+          const targetW = needsResize ? Math.max(4, Math.round((width * scale) / 4) * 4) : width;
+          const targetH = needsResize ? Math.max(4, Math.round((height * scale) / 4) * 4) : height;
+          if (!needsResize && ((width % 4) !== 0 || (height % 4) !== 0)) {
+            throw new Error(`glTF KTX2 requires dimensions divisible by 4 for "${item.label}" (${width}x${height}).`);
+          }
+          prepared.push({ ...item, rawBytes, expectedWidth: targetW, expectedHeight: targetH, maxDimension: needsResize ? MAX_BROWSER_TEXTURE_DIMENSION : 0 });
+        }
+      }
+
+      const poolWorkers = isMobile
+        ? 1
+        : (maxPixels > 16 * 1024 * 1024
+            ? Math.min(2, Math.max(1, cores - 2))
+            : Math.min(4, Math.max(1, cores - 2)));
+
+      let encodedResults = null;
+      if (useBelow) {
+        try {
+          const tasks = prepared.map((t) => ({
+            imageBytes: t.rawBytes,
+            options: {
+              mimeType: t.mimeType,
+              isInputSRGB: t.isSRGB,
+              qualityLevel: t.isSRGB ? 64 : 128,
+              effort: t.isSRGB ? 0 : 1,
+              maxDimension: t.maxDimension,
+              useWebGPU: true,
+            },
+            onStart: () => onProgress?.(`Encoding KTX2: ${t.label}...`),
+            onDone: (_res, doneCount) => onProgress?.(`KTX2 texture ${doneCount}/${prepared.length}: ${t.label}`),
+          }));
+          encodedResults = await runBelowKtxPool(tasks, poolWorkers);
+        } catch (err) {
+          if (isNonFallbackTextureError(err?.message)) throw err;
+          console.warn('[below-optimiser] BelowKTX failed during .3tz export, falling back to Basis 2.5:', err);
+          encodedResults = null;
+        }
+      }
+
+      if (!encodedResults) {
+        let fallbackBytesByIndex = null;
+        if (prepared.some((t) => !t.rawBytes || t.rawBytes.byteLength === 0)) {
+          fallbackBytesByIndex = await extractTexturesForFallback(sourceGlbBuffer);
+        }
+        encodedResults = [];
+        for (let i = 0; i < prepared.length; i++) {
+          const t = prepared[i];
+          let inputBytes = (t.rawBytes && t.rawBytes.byteLength > 0)
+            ? t.rawBytes
+            : fallbackBytesByIndex?.[t.texIndex];
+          if (!inputBytes || inputBytes.byteLength === 0) {
+            throw new Error(`Missing source bytes for fallback KTX2 encoding of "${t.label}".`);
+          }
+          if (t.maxDimension > 0) {
+            const bmp = await createImageBitmap(new Blob([inputBytes], { type: t.mimeType }), { colorSpaceConversion: 'none', premultiplyAlpha: 'none' });
+            const c = new OffscreenCanvas(t.expectedWidth, t.expectedHeight);
+            const ctx = c.getContext('2d');
+            ctx.imageSmoothingQuality = 'high';
+            ctx.drawImage(bmp, 0, 0, t.expectedWidth, t.expectedHeight);
+            bmp.close();
+            inputBytes = new Uint8Array(await (await c.convertToBlob({ type: 'image/png' })).arrayBuffer());
+            c.width = c.height = 1;
+          }
+          const ktx2Data = await encodeTextureToKtx2InWorker(inputBytes, {
+            isUASTC: false, enableDebug: false, generateMipmap: true,
+            qualityLevel: t.isSRGB ? 64 : 128, compressionLevel: 2,
+            isInputSRGB: t.isSRGB, isSetKTX2SRGBTransferFunc: t.isSRGB, isPerceptual: t.isSRGB,
+          });
+          encodedResults.push({ ktx2Data, diagnostics: { backend: 'basis25-fallback' } });
+        }
+      }
+
+      for (let i = 0; i < prepared.length; i++) {
+        const t = prepared[i];
+        const { ktx2Data } = encodedResults[i];
+        const container = readKtx2(ktx2Data);
+        const expectedLevels = Math.floor(Math.log2(Math.max(t.expectedWidth, t.expectedHeight))) + 1;
+        if (container.pixelWidth !== t.expectedWidth || container.pixelHeight !== t.expectedHeight ||
+            container.levels.length !== expectedLevels || container.levels.some((level) => !level.levelData.byteLength)) {
+          throw new Error(`KTX2 validation failed for "${t.label}": expected ${t.expectedWidth}x${t.expectedHeight} (${expectedLevels} mips), got ${container.pixelWidth}x${container.pixelHeight} (${container.levels.length} mips).`);
+        }
+        const exactBuf = ktx2Data.byteOffset === 0 && ktx2Data.byteLength === ktx2Data.buffer.byteLength
+          ? ktx2Data.buffer
+          : ktx2Data.slice().buffer;
+        ktx2Map[t.texIndex] = exactBuf;
+        transferList.push(exactBuf);
+      }
+
+      return { ktx2Map, transferList, encodedCount: prepared.length };
+    }
+
+    async function run3tzExportBelowWasm(sourceGlbBuffer, { wasmCodec, preserveFullResolutionTextures, useBelow, isMobile, cores }) {
+      if (meshWorkerBusy) {
+        disposeWarmMeshWorker();
+      }
+      const { worker: coord } = getWarmMeshWorker();
+      meshWorkerBusy = true;
+      const jobId = `3tz-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+      const tileWorkerCount = getBelowWasmTilePoolSize();
+      let poolWorkers = [];
+      let ktx2Encoded = 0;
+      let ktx2PassedThrough = 0;
+      let ktx2Ms = 0;
+
+      try {
+        return await new Promise((resolve, reject) => {
+          let settled = false;
+          let plan = null;
+          let maxLeafTris = 200000;
+          let totalTiles = 0;
+          let doneTiles = 0;
+          let leavesRequested = 0;
+          let leavesDispatched = 0;
+          const jobQueue = [];
+          const idleWorkers = [];
+          const parentState = new Map();
+          const pendingWorkerJobs = new Map();
+          const pendingMetaAcks = new Map();
+
+          const finish = (ok, val) => {
+            if (settled) return;
+            settled = true;
+            pendingWorkerJobs.clear();
+            pendingMetaAcks.clear();
+            jobQueue.length = 0;
+            parentState.clear();
+            if (ok) {
+              meshWorkerJobCount++;
+              parkWarmMeshWorker(coord);
+              clearBelowWasmTilePoolMeta();
+              resolve(val);
+            } else {
+              try { coord.postMessage({ type: '3tz-abort', id: jobId, error: val?.message || String(val) }); } catch { /* ignore */ }
+              disposeWarmMeshWorker();
+              disposeBelowWasmTilePool();
+              reject(val);
+            }
+          };
+
+          const updateTileProgress = (label) => {
+            if (!totalTiles) return;
+            const frac = 0.08 + (doneTiles / totalTiles) * 0.84;
+            setOptimizeProgress(frac);
+            setProgress(label || `Encoding 3D Tiles ${doneTiles}/${totalTiles}...`);
+          };
+
+          const maybePullMoreLeaves = () => {
+            if (!plan || settled) return;
+            const desiredInFlight = Math.max(2, poolWorkers.length * 2);
+            const currentlyQueuedLeaves = jobQueue.filter((j) => j.isLeaf).length;
+            const activeCount = pendingWorkerJobs.size;
+            const remaining = plan.leafIds.length - leavesRequested;
+            if (remaining <= 0) return;
+            const room = Math.max(0, desiredInFlight - currentlyQueuedLeaves - (activeCount - Math.min(activeCount, poolWorkers.length)));
+            const toPull = Math.min(remaining, Math.max(1, room));
+            if (leavesRequested === 0 || currentlyQueuedLeaves < poolWorkers.length) {
+              leavesRequested += toPull;
+              coord.postMessage({ type: '3tz-pull-leaves', id: jobId, count: toPull });
+            }
+          };
+
+          const pumpJobs = () => {
+            while (!settled && idleWorkers.length > 0 && jobQueue.length > 0) {
+              const w = idleWorkers.pop();
+              const job = jobQueue.shift();
+              const tid = `${jobId}-t-${job.nodeId}`;
+              pendingWorkerJobs.set(tid, { w, job });
+              w.postMessage(
+                {
+                  type: 'tile-encode',
+                  id: tid,
+                  nodeId: job.nodeId,
+                  sliceBuffers: job.sliceBuffers,
+                  targetTris: job.targetTris,
+                  codec: wasmCodec,
+                  textureMode: 0,
+                  needParentSlice: job.needParentSlice,
+                },
+                job.sliceBuffers
+              );
+            }
+          };
+
+          const handleTileResult = (w, msg) => {
+            const entry = pendingWorkerJobs.get(msg.id);
+            if (!entry || settled) return;
+            pendingWorkerJobs.delete(msg.id);
+            idleWorkers.push(w);
+
+            const { nodeId, glbBuffer, parentSliceBuffer, triCount, bounds, worldError, usedTexIds } = msg;
+            // Stream completed tile GLB directly to Coordinator WASM so main thread doesn't retain it.
+            coord.postMessage(
+              {
+                type: '3tz-submit',
+                id: jobId,
+                nodeId,
+                glbBuffer,
+                triCount,
+                bounds,
+                worldError,
+                usedTexIds,
+              },
+              [glbBuffer]
+            );
+
+            doneTiles++;
+            const node = plan.nodes[nodeId];
+            if (node && node.parent >= 0 && parentSliceBuffer) {
+              const parentNode = plan.nodes[node.parent];
+              let ps = parentState.get(parentNode.id);
+              if (!ps) {
+                ps = {
+                  slices: new Array(parentNode.children.length),
+                  arrived: 0,
+                  triSum: 0,
+                };
+                parentState.set(parentNode.id, ps);
+              }
+              ps.slices[node.childIndex] = parentSliceBuffer;
+              ps.arrived++;
+              ps.triSum += triCount;
+              if (ps.arrived === parentNode.children.length) {
+                const childSlices = ps.slices;
+                const mergedTris = ps.triSum;
+                parentState.delete(parentNode.id);
+                const targetTris = Math.max(64, Math.min(maxLeafTris, Math.round(mergedTris * 0.5)));
+                jobQueue.unshift({
+                  nodeId: parentNode.id,
+                  isLeaf: false,
+                  sliceBuffers: childSlices,
+                  targetTris,
+                  needParentSlice: parentNode.parent >= 0 ? 1 : 0,
+                });
+              }
+            }
+
+            if (entry.job.isLeaf && leavesDispatched < plan.leafIds.length) {
+              leavesDispatched++;
+            }
+            updateTileProgress();
+
+            if (doneTiles >= totalTiles) {
+              setProgress('Packing 3D Tiles (.3tz) archive...');
+              setOptimizeProgress(0.94);
+              coord.postMessage({ type: '3tz-pack', id: jobId });
+              return;
+            }
+            if (leavesRequested < plan.leafIds.length) {
+              leavesRequested++;
+              coord.postMessage({ type: '3tz-pull-leaves', id: jobId, count: 1 });
+            }
+            pumpJobs();
+          };
+
+          const initTileWorkers = (metaBuffer) => {
+            const count = Math.min(tileWorkerCount, Math.max(1, plan.leafIds.length));
+            poolWorkers = ensureBelowWasmTilePool(count);
+            let metaReady = 0;
+            for (let i = 0; i < poolWorkers.length; i++) {
+              const w = poolWorkers[i];
+              const mid = `${jobId}-m-${i}`;
+              pendingMetaAcks.set(mid, true);
+              w.onmessage = (ev) => {
+                const d = ev.data || {};
+                if (d.type === 'tile-meta-ready' && pendingMetaAcks.has(d.id)) {
+                  pendingMetaAcks.delete(d.id);
+                  metaReady++;
+                  if (metaReady === poolWorkers.length && !settled) {
+                    idleWorkers.push(...poolWorkers);
+                    const initialPull = Math.min(plan.leafIds.length, poolWorkers.length * 2);
+                    leavesRequested = initialPull;
+                    coord.postMessage({ type: '3tz-pull-leaves', id: jobId, count: initialPull });
+                  }
+                  return;
+                }
+                if (d.type === 'tile-done') {
+                  handleTileResult(w, d);
+                  return;
+                }
+                if (d.type === 'error') {
+                  finish(false, new Error(d.error || 'below.wasm tile worker error.'));
+                }
+              };
+              w.onerror = (ev) => finish(false, new Error(ev.message || 'below.wasm tile worker crashed.'));
+              w.onmessageerror = () => finish(false, new Error('Unable to read below.wasm tile worker result.'));
+              const copy = metaBuffer.slice(0);
+              w.postMessage({ type: 'tile-init-meta', id: mid, metaBuffer: copy }, [copy]);
+            }
+          };
+
+          coord.onerror = (ev) => finish(false, new Error(ev.message || 'below.wasm coordinator crashed.'));
+          coord.onmessageerror = () => finish(false, new Error('Unable to read below.wasm result.'));
+          coord.onmessage = async (event) => {
+            const msg = event.data || {};
+            if (msg.id !== jobId) return;
+
+            if (msg.type === 'progress') {
+              setProgress(msg.stage);
+              if (Number.isFinite(msg.fraction)) setOptimizeProgress(msg.fraction);
+              return;
+            }
+            if (msg.type === 'error') {
+              finish(false, new Error(msg.error || 'below.wasm 3D Tiles export failed.'));
+              return;
+            }
+            if (msg.type === 'textures-ready') {
+              ktx2PassedThrough = msg.ktx2PassedThrough || 0;
+              const extracted = msg.textures || [];
+              if (extracted.length === 0) {
+                coord.postMessage({ type: 'ktx2-ready', id: jobId, ktx2Map: {} });
+                return;
+              }
+              const tK0 = performance.now();
+              try {
+                const { ktx2Map, transferList, encodedCount } = await encodeExtractedFor3tz(extracted, {
+                  sourceGlbBuffer,
+                  preserveFullResolutionTextures,
+                  useBelow,
+                  isMobile,
+                  cores,
+                  onProgress: (text) => setProgress(text),
+                });
+                ktx2Encoded = encodedCount;
+                ktx2Ms = Math.round(performance.now() - tK0);
+                coord.postMessage({ type: 'ktx2-ready', id: jobId, ktx2Map }, transferList);
+              } catch (err) {
+                const message = err instanceof Error ? err.message : String(err);
+                try { coord.postMessage({ type: 'ktx2-ready', id: jobId, error: message }); } catch { /* ignore */ }
+                finish(false, err instanceof Error ? err : new Error(message));
+              }
+              return;
+            }
+            if (msg.type === '3tz-plan') {
+              plan = msg.plan;
+              maxLeafTris = msg.maxLeafTris || 200000;
+              totalTiles = plan.nodes.length;
+              updateTileProgress(`Tiling ${totalTiles} nodes across ${Math.min(tileWorkerCount, Math.max(1, plan.leafIds.length))} WASM workers...`);
+              initTileWorkers(msg.metaBuffer);
+              return;
+            }
+            if (msg.type === '3tz-leaf') {
+              const node = plan.nodes[msg.nodeId];
+              jobQueue.push({
+                nodeId: msg.nodeId,
+                isLeaf: true,
+                sliceBuffers: [msg.sliceBuffer],
+                targetTris: 0,
+                needParentSlice: node && node.parent >= 0 ? 1 : 0,
+              });
+              pumpJobs();
+              return;
+            }
+            if (msg.type === '3tz-done') {
+              finish(true, {
+                archiveBuffer: msg.archiveBuffer,
+                stats: {
+                  ...msg.stats,
+                  concurrency: poolWorkers.length,
+                  ktx2Ms,
+                },
+                ktx2Encoded,
+                ktx2PassedThrough,
+              });
+            }
+          };
+
+          const copyForCoord = sourceGlbBuffer.slice(0);
+          coord.postMessage(
+            {
+              type: 'build-3tz',
+              id: jobId,
+              glbBuffer: copyForCoord,
+              codec: wasmCodec,
+              maxLeafTris: 200000,
+              branchFactor: 4,
+              textureMode: 0,
+            },
+            [copyForCoord]
+          );
+        });
+      } finally {
+        meshWorkerBusy = false;
+      }
+    }
+
     async function run3tzExport() {
       if (!originalArrayBuffer || isOptimizing || isExporting3tz || isImporting || isPreparingPreview) return;
       if (isOrientationEditMode) {
@@ -4805,7 +5290,7 @@
       window.__belowOptimiserLastError = null;
       const exportStart = performance.now();
       const preserveFullResolutionTextures = shouldPreserveFullResolutionTextures();
-      const { key: presetKey, dracoOptions } = getSelected3tzPreset();
+      const { key: presetKey, wasmCodec, dracoOptions } = getSelected3tzPreset();
       const useBelow = canUseBelowKtx();
       const isMobile = isMobileOrIOSBrowser();
       const cores = navigator.hardwareConcurrency || 4;
@@ -4829,171 +5314,133 @@
       let doc = null;
       try {
         await commitPendingScaleToBuffers();
-        const readIO = await initReadOnlyIO();
-        doc = await readIO.readBinary(new Uint8Array(originalArrayBuffer));
-        const textures = doc.getRoot().listTextures();
-        normalizeTextureMimeTypes(textures);
 
-        // Pass already-valid KTX 2.0 textures straight through with ZERO re-encoding.
-        // Encode PNG/JPEG/WebP textures via the warm BelowKTX worker pool.
-        const ktx2Map = {};
-        const toEncode = [];
-        const texPlaceholder = new Uint8Array([0]);
+        let blob = null;
+        let totalBytes = 0;
+        let finalStats = null;
+        let ktx2Encoded = 0;
         let ktx2PassedThrough = 0;
-        let maxPixels = 0;
-        for (let texIndex = 0; texIndex < textures.length; texIndex++) {
-          const tex = textures[texIndex];
-          const img = tex.getImage();
-          if (!img || img.byteLength === 0) continue;
-          const mimeType = detectImageMimeType(img) || tex.getMimeType() || '';
-          if (mimeType === 'image/ktx2') {
-            ktx2PassedThrough++;
-            continue;
-          }
-          if (!KTX2_SUPPORTED_MIME_TYPES.has(mimeType)) continue;
-          const label = tex.getName() || tex.getURI() || `texture_${texIndex + 1}`;
-          const isSRGB = getTextureColorSpace(tex) === 'srgb';
-          const { width, height } = await getImageDimensions(img, mimeType);
-          const dim = Math.max(width, height);
-          const px = width * height;
-          if (px > maxPixels) maxPixels = px;
-          if (preserveFullResolutionTextures) {
-            if ((width % 4) !== 0 || (height % 4) !== 0) {
-              throw new Error(`glTF KTX2 requires dimensions divisible by 4 for "${label}" (${width}x${height}).`);
-            }
-            if (px > MAX_SOURCE_PIXELS && !useBelow) {
-              throw new Error(`"${label}" exceeds the browser encoder's 8192x8192-pixel budget. Use the CLI for this full-resolution texture.`);
-            }
-            toEncode.push({ tex, texIndex, label, mimeType, isSRGB, rawBytes: img.slice(), expectedWidth: width, expectedHeight: height, maxDimension: 0 });
-            // Release source PNG/JPEG bytes from doc early; fallback re-reads originalArrayBuffer if needed.
-            tex.setImage(texPlaceholder);
-          } else {
-            const needsResize = dim > MAX_BROWSER_TEXTURE_DIMENSION;
-            const scale = needsResize ? MAX_BROWSER_TEXTURE_DIMENSION / dim : 1;
-            const targetW = needsResize ? Math.max(4, Math.round((width * scale) / 4) * 4) : width;
-            const targetH = needsResize ? Math.max(4, Math.round((height * scale) / 4) * 4) : height;
-            if (!needsResize && ((width % 4) !== 0 || (height % 4) !== 0)) {
-              throw new Error(`glTF KTX2 requires dimensions divisible by 4 for "${label}" (${width}x${height}).`);
-            }
-            toEncode.push({ tex, texIndex, label, mimeType, isSRGB, rawBytes: img.slice(), expectedWidth: targetW, expectedHeight: targetH, maxDimension: needsResize ? MAX_BROWSER_TEXTURE_DIMENSION : 0 });
-            tex.setImage(texPlaceholder);
+
+        if (canUseBelowWasm()) {
+          try {
+            const wasmRes = await run3tzExportBelowWasm(originalArrayBuffer, {
+              wasmCodec,
+              preserveFullResolutionTextures,
+              useBelow,
+              isMobile,
+              cores,
+            });
+            blob = new Blob([wasmRes.archiveBuffer], { type: 'application/octet-stream' });
+            totalBytes = blob.size;
+            finalStats = wasmRes.stats;
+            ktx2Encoded = wasmRes.ktx2Encoded;
+            ktx2PassedThrough = wasmRes.ktx2PassedThrough;
+          } catch (err) {
+            if (!isBelowWasmLoadError(err)) throw err;
+            console.warn('[below-optimiser] below.wasm unavailable for .3tz, falling back to JS tiler:', err);
+            belowWasmDisabled = true;
+            disposeWarmMeshWorker();
+            disposeBelowWasmTilePool();
           }
         }
 
-        const hasEncodeWork = toEncode.length > 0;
-        if (hasEncodeWork) {
-          setProgress(`Encoding ${toEncode.length} texture(s) with BelowKTX...`);
-          setOptimizeProgress(0.06);
-          const poolWorkers = isMobile
-            ? 1
-            : (maxPixels > 16 * 1024 * 1024
-                ? Math.min(2, Math.max(1, cores - 2))
-                : Math.min(4, Math.max(1, cores - 2)));
+        if (!blob) {
+          const readIO = await initReadOnlyIO();
+          doc = await readIO.readBinary(new Uint8Array(originalArrayBuffer));
+          const textures = doc.getRoot().listTextures();
+          normalizeTextureMimeTypes(textures);
 
-          let encodedResults = null;
-          if (useBelow) {
-            try {
-              const tasks = toEncode.map((t) => ({
-                imageBytes: t.rawBytes,
-                options: {
-                  mimeType: t.mimeType,
-                  isInputSRGB: t.isSRGB,
-                  qualityLevel: t.isSRGB ? 64 : 128,
-                  effort: t.isSRGB ? 0 : 1,
-                  maxDimension: t.maxDimension,
-                  useWebGPU: true,
-                },
-                onStart: () => setProgress(`Encoding KTX2: ${t.label}...`),
-                onDone: (_res, doneCount) => {
-                  setProgress(`KTX2 texture ${doneCount}/${toEncode.length}: ${t.label}`);
-                  setOptimizeProgress(0.06 + (doneCount / toEncode.length) * 0.22);
-                },
-              }));
-              encodedResults = await runBelowKtxPool(tasks, poolWorkers);
-            } catch (err) {
-              if (isNonFallbackTextureError(err?.message)) throw err;
-              console.warn('[below-optimiser] BelowKTX failed during .3tz export, falling back to Basis 2.5:', err);
-              encodedResults = null;
+          // Pass already-valid KTX 2.0 textures straight through with ZERO re-encoding.
+          // Encode PNG/JPEG/WebP textures via the warm BelowKTX worker pool.
+          const ktx2Map = {};
+          const toEncode = [];
+          const texPlaceholder = new Uint8Array([0]);
+          let maxPixels = 0;
+          for (let texIndex = 0; texIndex < textures.length; texIndex++) {
+            const tex = textures[texIndex];
+            const img = tex.getImage();
+            if (!img || img.byteLength === 0) continue;
+            const mimeType = detectImageMimeType(img) || tex.getMimeType() || '';
+            if (mimeType === 'image/ktx2') {
+              ktx2PassedThrough++;
+              continue;
             }
-          }
-
-          if (!encodedResults) {
-            let fallbackBytesByIndex = null;
-            if (toEncode.some((t) => !t.rawBytes || t.rawBytes.byteLength === 0)) {
-              const fallbackDoc = await readIO.readBinary(new Uint8Array(originalArrayBuffer));
-              normalizeTextureMimeTypes(fallbackDoc.getRoot().listTextures());
-              fallbackBytesByIndex = fallbackDoc.getRoot().listTextures().map((tex) => {
-                const img = tex.getImage();
-                return img ? img.slice() : null;
-              });
-            }
-            encodedResults = [];
-            for (let i = 0; i < toEncode.length; i++) {
-              const t = toEncode[i];
-              let inputBytes = (t.rawBytes && t.rawBytes.byteLength > 0)
-                ? t.rawBytes
-                : fallbackBytesByIndex?.[t.texIndex];
-              if (!inputBytes || inputBytes.byteLength === 0) {
-                throw new Error(`Missing source bytes for fallback KTX2 encoding of "${t.label}".`);
+            if (!KTX2_SUPPORTED_MIME_TYPES.has(mimeType)) continue;
+            const label = tex.getName() || tex.getURI() || `texture_${texIndex + 1}`;
+            const isSRGB = getTextureColorSpace(tex) === 'srgb';
+            const { width, height } = await getImageDimensions(img, mimeType);
+            const dim = Math.max(width, height);
+            const px = width * height;
+            if (px > maxPixels) maxPixels = px;
+            if (preserveFullResolutionTextures) {
+              if ((width % 4) !== 0 || (height % 4) !== 0) {
+                throw new Error(`glTF KTX2 requires dimensions divisible by 4 for "${label}" (${width}x${height}).`);
               }
-              if (t.maxDimension > 0) {
-                const bmp = await createImageBitmap(new Blob([inputBytes], { type: t.mimeType }), { colorSpaceConversion: 'none', premultiplyAlpha: 'none' });
-                const c = new OffscreenCanvas(t.expectedWidth, t.expectedHeight);
-                const ctx = c.getContext('2d');
-                ctx.imageSmoothingQuality = 'high';
-                ctx.drawImage(bmp, 0, 0, t.expectedWidth, t.expectedHeight);
-                bmp.close();
-                inputBytes = new Uint8Array(await (await c.convertToBlob({ type: 'image/png' })).arrayBuffer());
-                c.width = c.height = 1;
+              if (px > MAX_SOURCE_PIXELS && !useBelow) {
+                throw new Error(`"${label}" exceeds the browser encoder's 8192x8192-pixel budget. Use the CLI for this full-resolution texture.`);
               }
-              const ktx2Data = await encodeTextureToKtx2InWorker(inputBytes, {
-                isUASTC: false, enableDebug: false, generateMipmap: true,
-                qualityLevel: t.isSRGB ? 64 : 128, compressionLevel: 2,
-                isInputSRGB: t.isSRGB, isSetKTX2SRGBTransferFunc: t.isSRGB, isPerceptual: t.isSRGB,
-              });
-              encodedResults.push({ ktx2Data, diagnostics: { backend: 'basis25-fallback' } });
-              setOptimizeProgress(0.06 + ((i + 1) / toEncode.length) * 0.22);
+              toEncode.push({ tex, texIndex, label, mimeType, isSRGB, rawBytes: img.slice(), expectedWidth: width, expectedHeight: height, maxDimension: 0 });
+              tex.setImage(texPlaceholder);
+            } else {
+              const needsResize = dim > MAX_BROWSER_TEXTURE_DIMENSION;
+              const scale = needsResize ? MAX_BROWSER_TEXTURE_DIMENSION / dim : 1;
+              const targetW = needsResize ? Math.max(4, Math.round((width * scale) / 4) * 4) : width;
+              const targetH = needsResize ? Math.max(4, Math.round((height * scale) / 4) * 4) : height;
+              if (!needsResize && ((width % 4) !== 0 || (height % 4) !== 0)) {
+                throw new Error(`glTF KTX2 requires dimensions divisible by 4 for "${label}" (${width}x${height}).`);
+              }
+              toEncode.push({ tex, texIndex, label, mimeType, isSRGB, rawBytes: img.slice(), expectedWidth: targetW, expectedHeight: targetH, maxDimension: needsResize ? MAX_BROWSER_TEXTURE_DIMENSION : 0 });
+              tex.setImage(texPlaceholder);
             }
           }
 
-          for (let i = 0; i < toEncode.length; i++) {
-            const t = toEncode[i];
-            const { ktx2Data } = encodedResults[i];
-            const container = readKtx2(ktx2Data);
-            const expectedLevels = Math.floor(Math.log2(Math.max(t.expectedWidth, t.expectedHeight))) + 1;
-            if (container.pixelWidth !== t.expectedWidth || container.pixelHeight !== t.expectedHeight ||
-                container.levels.length !== expectedLevels || container.levels.some((level) => !level.levelData.byteLength)) {
-              throw new Error(`KTX2 validation failed for "${t.label}": expected ${t.expectedWidth}x${t.expectedHeight} (${expectedLevels} mips), got ${container.pixelWidth}x${container.pixelHeight} (${container.levels.length} mips).`);
-            }
-            ktx2Map[t.texIndex] = ktx2Data;
+          const hasEncodeWork = toEncode.length > 0;
+          if (hasEncodeWork) {
+            setProgress(`Encoding ${toEncode.length} texture(s) with BelowKTX...`);
+            setOptimizeProgress(0.06);
+            const { ktx2Map: encodedMap, encodedCount } = await encodeExtractedFor3tz(
+              toEncode.map((t) => ({ texIndex: t.texIndex, label: t.label, mimeType: t.mimeType, isSRGB: t.isSRGB, buffer: t.rawBytes.buffer })),
+              {
+                sourceGlbBuffer: originalArrayBuffer,
+                preserveFullResolutionTextures,
+                useBelow,
+                isMobile,
+                cores,
+                onProgress: (text) => setProgress(text),
+              }
+            );
+            Object.assign(ktx2Map, encodedMap);
+            ktx2Encoded = encodedCount;
           }
+
+          const baseFraction = hasEncodeWork ? 0.30 : 0.08;
+          const pool = getWarmTileWorkerPool();
+          const res = await buildTileset3tz(
+            doc,
+            { Document, io: readIO, KHRTextureBasisu },
+            {
+              tileWorkerPool: pool,
+              maxLeafTriangles: 200000,
+              branchFactor: 4,
+              textureMode: 'external',
+              ktx2Map,
+              dracoOptions,
+              outputMode: 'chunks',
+              onProgress: (stage, frac) => {
+                setProgress(stage || 'Building 3D Tiles...');
+                if (Number.isFinite(frac)) {
+                  setOptimizeProgress(baseFraction + Math.min(1, Math.max(0, frac)) * (1 - baseFraction));
+                }
+              },
+            }
+          );
+          doc = null;
+          blob = new Blob(res.chunks, { type: 'application/octet-stream' });
+          totalBytes = res.totalBytes;
+          finalStats = { ...res.stats, engine: 'tiles3d-js' };
+          res.chunks = null;
         }
 
-        const baseFraction = hasEncodeWork ? 0.30 : 0.08;
-        const pool = getWarmTileWorkerPool();
-        const res = await buildTileset3tz(
-          doc,
-          { Document, io: readIO, KHRTextureBasisu },
-          {
-            tileWorkerPool: pool,
-            maxLeafTriangles: 200000,
-            branchFactor: 4,
-            textureMode: 'external',
-            ktx2Map,
-            dracoOptions,
-            outputMode: 'chunks',
-            onProgress: (stage, frac) => {
-              setProgress(stage || 'Building 3D Tiles...');
-              if (Number.isFinite(frac)) {
-                setOptimizeProgress(baseFraction + Math.min(1, Math.max(0, frac)) * (1 - baseFraction));
-              }
-            },
-          }
-        );
-        doc = null;
-
-        const blob = new Blob(res.chunks, { type: 'application/octet-stream' });
-        res.chunks = null;
         if (new URLSearchParams(location.search).get('test') === '1') {
           window.__belowOptimiserTestOutput3tz = blob;
         }
@@ -5007,21 +5454,22 @@
 
         const totalMs = Math.round(performance.now() - exportStart);
         window.__belowOptimiserLast3tzSummary = {
-          ...res.stats,
-          totalBytes: res.totalBytes,
+          ...finalStats,
+          totalBytes,
           preset: presetKey,
-          ktx2Encoded: toEncode.length,
+          ktx2Encoded,
           ktx2PassedThrough,
           totalMs,
         };
         setOptimizeProgress(1);
         showStatusMessage(
-          `3D Tiles ready in ${formatElapsed(totalMs)} (${res.stats.tileCount} tiles, ${(res.totalBytes / 1048576).toFixed(1)} MB).`,
+          `3D Tiles ready in ${formatElapsed(totalMs)} (${finalStats.tileCount} tiles, ${(totalBytes / 1048576).toFixed(1)} MB).`,
           false
         );
       } catch (err) {
         console.error('3D Tiles (.3tz) export failed:', err);
         disposeWarmTileWorkerPool();
+        disposeBelowWasmTilePool();
         window.__belowOptimiserLastError = {
           message: err instanceof Error ? err.message : String(err),
           stack: err instanceof Error ? err.stack : '',

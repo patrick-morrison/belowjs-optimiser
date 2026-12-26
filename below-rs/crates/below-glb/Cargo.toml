@@ -1,0 +1,11 @@
+[package]
+name = "below-glb"
+version = "0.1.0"
+edition = "2021"
+description = "Zero-dependency pure-Rust GLB 2.0 reader, streaming writer, and fast geometry ops"
+
+[lib]
+name = "below_glb"
+path = "src/lib.rs"
+
+[dependencies]

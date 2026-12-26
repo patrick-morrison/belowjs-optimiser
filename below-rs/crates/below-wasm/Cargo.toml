@@ -1,0 +1,15 @@
+[package]
+name = "below-wasm"
+version = "0.1.0"
+edition = "2021"
+description = "Zero-dependency pure-Rust WASM engine for Below Optimiser (GLB, Simplify, Draco, Meshopt, 3D Tiles 1.1 .3tz)"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+below-3tz = { path = "../below-3tz" }
+below-draco = { path = "../below-draco" }
+below-glb = { path = "../below-glb" }
+below-meshopt = { path = "../below-meshopt" }
+below-simplify = { path = "../below-simplify" }

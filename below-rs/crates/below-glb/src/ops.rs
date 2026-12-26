@@ -1,0 +1,652 @@
+//! High-speed zero-allocation-per-entry geometry operations:
+//! - `join_by_material()`
+//! - `weld_exact()` (open-addressed flat `Vec<i32>` power-of-2 hash table)
+//! - `weld_tolerance(eps)` (O(N) quantized 3D spatial hash grid for Draco tile seams)
+//! - `compact_prim()` (O(V+I) unreferenced vertex & degenerate triangle removal)
+
+use crate::types::{MeshPrim, Scene};
+
+/// Join all primitives sharing the same `material_idx` into one contiguous `MeshPrim` per material.
+/// Pre-allocates exact capacities with zero reallocations.
+pub fn join_by_material(scene: &mut Scene) {
+    if scene.primitives.len() <= 1 {
+        return;
+    }
+    let old = std::mem::take(&mut scene.primitives);
+    scene.primitives = join_primitives_by_material(old);
+}
+
+/// Pure function version of `join_by_material`.
+pub fn join_primitives_by_material(prims: Vec<MeshPrim>) -> Vec<MeshPrim> {
+    if prims.len() <= 1 {
+        return prims;
+    }
+
+    // Group indices by material_idx preserving first-seen order
+    let mut group_mats: Vec<usize> = Vec::new();
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+
+    for (i, p) in prims.iter().enumerate() {
+        if let Some(pos) = group_mats.iter().position(|&m| m == p.material_idx) {
+            groups[pos].push(i);
+        } else {
+            group_mats.push(p.material_idx);
+            groups.push(vec![i]);
+        }
+    }
+
+    if groups.len() == prims.len() {
+        return prims;
+    }
+
+    let mut prim_opts: Vec<Option<MeshPrim>> = prims.into_iter().map(Some).collect();
+    let mut out = Vec::with_capacity(groups.len());
+
+    for (mat_idx, member_ids) in group_mats.into_iter().zip(groups.into_iter()) {
+        if member_ids.len() == 1 {
+            out.push(prim_opts[member_ids[0]].take().unwrap());
+            continue;
+        }
+
+        let mut total_v = 0usize;
+        let mut total_i = 0usize;
+        let mut any_norm = false;
+        let mut any_uv = false;
+        let mut any_col = false;
+
+        for &id in &member_ids {
+            let p = prim_opts[id].as_ref().unwrap();
+            total_v += p.positions.len();
+            total_i += p.indices.len();
+            any_norm |= p.normals.is_some();
+            any_uv |= p.uvs.is_some();
+            any_col |= p.colors.is_some();
+        }
+
+        let mut positions = Vec::with_capacity(total_v);
+        let mut normals = if any_norm { Some(Vec::with_capacity(total_v)) } else { None };
+        let mut uvs = if any_uv { Some(Vec::with_capacity(total_v)) } else { None };
+        let mut colors = if any_col { Some(Vec::with_capacity(total_v)) } else { None };
+        let mut indices = Vec::with_capacity(total_i);
+
+        for &id in &member_ids {
+            let p = prim_opts[id].take().unwrap();
+            let base = positions.len() as u32;
+            let vc = p.positions.len();
+            positions.extend_from_slice(&p.positions);
+
+            if let Some(ref mut dst) = normals {
+                if let Some(ref src) = p.normals {
+                    dst.extend_from_slice(src);
+                } else {
+                    dst.resize(dst.len() + vc, [0.0, 1.0, 0.0]);
+                }
+            }
+            if let Some(ref mut dst) = uvs {
+                if let Some(ref src) = p.uvs {
+                    dst.extend_from_slice(src);
+                } else {
+                    dst.resize(dst.len() + vc, [0.0, 0.0]);
+                }
+            }
+            if let Some(ref mut dst) = colors {
+                if let Some(ref src) = p.colors {
+                    dst.extend_from_slice(src);
+                } else {
+                    dst.resize(dst.len() + vc, [1.0, 1.0, 1.0, 1.0]);
+                }
+            }
+            for &idx in &p.indices {
+                indices.push(idx + base);
+            }
+        }
+
+        out.push(MeshPrim {
+            positions,
+            normals,
+            uvs,
+            colors,
+            indices,
+            material_idx: mat_idx,
+        });
+    }
+
+    out
+}
+
+#[inline]
+fn canon_f32_bits(v: f32) -> u32 {
+    let b = v.to_bits();
+    if b == 0x8000_0000 { 0 } else { b }
+}
+
+#[inline]
+fn hash_mix(mut h: u64, v: u32) -> u64 {
+    h ^= v as u64;
+    h = h.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    h
+}
+
+#[inline]
+fn hash_finish(mut h: u64) -> u64 {
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+    h ^= h >> 33;
+    h
+}
+
+/// Blazing-fast exact vertex welding using an open-addressed flat power-of-2 hash table
+/// with 8-bit inline hash tag fingerprint (zero per-entry allocations, zero `-1` memset).
+/// Canonicalizes `-0.0` to `+0.0`.
+/// Returns the number of duplicate vertices removed.
+pub fn weld_exact(prim: &mut MeshPrim) -> usize {
+    let n = prim.positions.len();
+    if n <= 1 {
+        return 0;
+    }
+
+    let cap = (n.saturating_mul(2)).next_power_of_two().max(16);
+    let mask = cap - 1;
+    let mut remap: Vec<u32> = vec![0; n];
+
+    let pos = &prim.positions;
+    let norms = prim.normals.as_deref();
+    let uvs = prim.uvs.as_deref();
+    let cols = prim.colors.as_deref();
+
+    let mut unique_indices: Vec<u32> = Vec::with_capacity(n);
+
+    if n < (1 << 24) {
+        // Fast path (< 16.7M verts): pack `(tag8 << 24) | (new_id + 1)` into zero-initialized Vec<u32>.
+        // Rejects 99.6% of hash collisions in 1 register compare without touching attribute arrays!
+        let mut table: Vec<u32> = vec![0; cap];
+
+        for i in 0..n {
+            let p = pos[i];
+            let mut h = 0x517C_C1B7_2722_0A95u64;
+            h = hash_mix(h, canon_f32_bits(p[0]));
+            h = hash_mix(h, canon_f32_bits(p[1]));
+            h = hash_mix(h, canon_f32_bits(p[2]));
+            if let Some(ns) = norms {
+                let nv = ns[i];
+                h = hash_mix(h, canon_f32_bits(nv[0]));
+                h = hash_mix(h, canon_f32_bits(nv[1]));
+                h = hash_mix(h, canon_f32_bits(nv[2]));
+            }
+            if let Some(us) = uvs {
+                let uv = us[i];
+                h = hash_mix(h, canon_f32_bits(uv[0]));
+                h = hash_mix(h, canon_f32_bits(uv[1]));
+            }
+            if let Some(cs) = cols {
+                let c = cs[i];
+                h = hash_mix(h, canon_f32_bits(c[0]));
+                h = hash_mix(h, canon_f32_bits(c[1]));
+                h = hash_mix(h, canon_f32_bits(c[2]));
+                h = hash_mix(h, canon_f32_bits(c[3]));
+            }
+
+            let hfin = hash_finish(h);
+            let tag = ((hfin >> 56) as u32) << 24;
+            let mut slot = (hfin as usize) & mask;
+            loop {
+                let entry = table[slot];
+                if entry == 0 {
+                    let new_id = unique_indices.len() as u32;
+                    table[slot] = tag | (new_id + 1);
+                    unique_indices.push(i as u32);
+                    remap[i] = new_id;
+                    break;
+                }
+                if (entry & 0xFF00_0000) == tag {
+                    let cand_new = (entry & 0x00FF_FFFF) - 1;
+                    let cand = unique_indices[cand_new as usize] as usize;
+                    if vertices_exact_eq(pos, norms, uvs, cols, i, cand) {
+                        remap[i] = cand_new;
+                        break;
+                    }
+                }
+                slot = (slot + 1) & mask;
+            }
+        }
+    } else {
+        let mut table: Vec<i32> = vec![-1; cap];
+
+        for i in 0..n {
+            let p = pos[i];
+            let mut h = 0x517C_C1B7_2722_0A95u64;
+            h = hash_mix(h, canon_f32_bits(p[0]));
+            h = hash_mix(h, canon_f32_bits(p[1]));
+            h = hash_mix(h, canon_f32_bits(p[2]));
+            if let Some(ns) = norms {
+                let nv = ns[i];
+                h = hash_mix(h, canon_f32_bits(nv[0]));
+                h = hash_mix(h, canon_f32_bits(nv[1]));
+                h = hash_mix(h, canon_f32_bits(nv[2]));
+            }
+            if let Some(us) = uvs {
+                let uv = us[i];
+                h = hash_mix(h, canon_f32_bits(uv[0]));
+                h = hash_mix(h, canon_f32_bits(uv[1]));
+            }
+            if let Some(cs) = cols {
+                let c = cs[i];
+                h = hash_mix(h, canon_f32_bits(c[0]));
+                h = hash_mix(h, canon_f32_bits(c[1]));
+                h = hash_mix(h, canon_f32_bits(c[2]));
+                h = hash_mix(h, canon_f32_bits(c[3]));
+            }
+
+            let mut slot = (hash_finish(h) as usize) & mask;
+            loop {
+                let entry = table[slot];
+                if entry == -1 {
+                    let new_id = unique_indices.len() as u32;
+                    table[slot] = new_id as i32;
+                    unique_indices.push(i as u32);
+                    remap[i] = new_id;
+                    break;
+                }
+                let cand_new = entry as usize;
+                let cand = unique_indices[cand_new] as usize;
+                if vertices_exact_eq(pos, norms, uvs, cols, i, cand) {
+                    remap[i] = cand_new as u32;
+                    break;
+                }
+                slot = (slot + 1) & mask;
+            }
+        }
+    }
+
+    let unique_count = unique_indices.len();
+    let removed = n - unique_count;
+    if removed == 0 {
+        return 0;
+    }
+
+    // Compact vertex attributes in-place (since unique_indices[k] >= k always!)
+    for (dst, &src_u32) in unique_indices.iter().enumerate() {
+        let src = src_u32 as usize;
+        prim.positions[dst] = prim.positions[src];
+    }
+    prim.positions.truncate(unique_count);
+
+    if let Some(ref mut ns) = prim.normals {
+        for (dst, &src_u32) in unique_indices.iter().enumerate() {
+            ns[dst] = ns[src_u32 as usize];
+        }
+        ns.truncate(unique_count);
+    }
+    if let Some(ref mut us) = prim.uvs {
+        for (dst, &src_u32) in unique_indices.iter().enumerate() {
+            us[dst] = us[src_u32 as usize];
+        }
+        us.truncate(unique_count);
+    }
+    if let Some(ref mut cs) = prim.colors {
+        for (dst, &src_u32) in unique_indices.iter().enumerate() {
+            cs[dst] = cs[src_u32 as usize];
+        }
+        cs.truncate(unique_count);
+    }
+
+    for idx in &mut prim.indices {
+        let i = *idx as usize;
+        if i < remap.len() {
+            *idx = remap[i];
+        }
+    }
+
+    removed
+}
+
+#[inline]
+fn vertices_exact_eq(
+    pos: &[[f32; 3]],
+    norms: Option<&[[f32; 3]]>,
+    uvs: Option<&[[f32; 2]]>,
+    cols: Option<&[[f32; 4]]>,
+    a: usize,
+    b: usize,
+) -> bool {
+    let pa = pos[a];
+    let pb = pos[b];
+    if canon_f32_bits(pa[0]) != canon_f32_bits(pb[0])
+        || canon_f32_bits(pa[1]) != canon_f32_bits(pb[1])
+        || canon_f32_bits(pa[2]) != canon_f32_bits(pb[2])
+    {
+        return false;
+    }
+    if let Some(us) = uvs {
+        let ua = us[a];
+        let ub = us[b];
+        if canon_f32_bits(ua[0]) != canon_f32_bits(ub[0])
+            || canon_f32_bits(ua[1]) != canon_f32_bits(ub[1])
+        {
+            return false;
+        }
+    }
+    if let Some(ns) = norms {
+        let na = ns[a];
+        let nb = ns[b];
+        if canon_f32_bits(na[0]) != canon_f32_bits(nb[0])
+            || canon_f32_bits(na[1]) != canon_f32_bits(nb[1])
+            || canon_f32_bits(na[2]) != canon_f32_bits(nb[2])
+        {
+            return false;
+        }
+    }
+    if let Some(cs) = cols {
+        let ca = cs[a];
+        let cb = cs[b];
+        if canon_f32_bits(ca[0]) != canon_f32_bits(cb[0])
+            || canon_f32_bits(ca[1]) != canon_f32_bits(cb[1])
+            || canon_f32_bits(ca[2]) != canon_f32_bits(cb[2])
+            || canon_f32_bits(ca[3]) != canon_f32_bits(cb[3])
+        {
+            return false;
+        }
+    }
+    true
+}
+
+#[inline]
+fn hash_cell(cx: i64, cy: i64, cz: i64, mask: usize) -> usize {
+    let h = (cx as u64).wrapping_mul(73856093)
+        ^ (cy as u64).wrapping_mul(19349663)
+        ^ (cz as u64).wrapping_mul(83492791);
+    ((h ^ (h >> 29)) as usize) & mask
+}
+
+/// O(N) quantized 3D spatial hash grid welding for Draco/tile seams.
+/// Welds vertices within Euclidean distance `eps` whose UVs/normals/colors also agree
+/// (preserving UV chart seams and sharp shading creases). Drops any triangles that become degenerate.
+/// Returns the number of vertices removed.
+pub fn weld_tolerance(prim: &mut MeshPrim, eps: f32) -> usize {
+    weld_tolerance_impl(prim, eps, true)
+}
+
+/// O(N) quantized 3D spatial hash grid welding matching positions only (ignores UV/normal differences).
+/// Returns the number of vertices removed.
+pub fn weld_positions_tolerance(prim: &mut MeshPrim, eps: f32) -> usize {
+    weld_tolerance_impl(prim, eps, false)
+}
+
+fn weld_tolerance_impl(prim: &mut MeshPrim, eps: f32, check_attrs: bool) -> usize {
+    let n = prim.positions.len();
+    if n <= 1 {
+        return 0;
+    }
+    if eps <= 0.0 {
+        return weld_exact(prim);
+    }
+
+    let inv_cell = 1.0f64 / (eps as f64).max(1e-9);
+    let eps2 = eps * eps;
+    let uv_eps2 = 1e-4f32 * 1e-4f32;
+    let col_eps2 = 1e-2f32 * 1e-2f32;
+    let norm_dot_min = 0.9f32;
+
+    let cap = (n.saturating_mul(2)).next_power_of_two().max(64);
+    let mask = cap - 1;
+
+    // Flat intrusive singly-linked hash buckets (ZERO per-bucket heap allocations!)
+    let mut head: Vec<i32> = vec![-1; cap];
+    let mut next: Vec<i32> = Vec::with_capacity(n);
+    let mut unique_indices: Vec<u32> = Vec::with_capacity(n);
+    let mut remap: Vec<u32> = vec![0; n];
+
+    let pos = &prim.positions;
+    let norms = if check_attrs { prim.normals.as_deref() } else { None };
+    let uvs = if check_attrs { prim.uvs.as_deref() } else { None };
+    let cols = if check_attrs { prim.colors.as_deref() } else { None };
+
+    // Neighbor offset order: (0,0,0) first for fast hit on exact / same-cell duplicates
+    const NEIGHBORS: [(i64, i64, i64); 27] = [
+        (0, 0, 0),
+        (-1, 0, 0), (1, 0, 0), (0, -1, 0), (0, 1, 0), (0, 0, -1), (0, 0, 1),
+        (-1, -1, 0), (-1, 1, 0), (1, -1, 0), (1, 1, 0),
+        (-1, 0, -1), (-1, 0, 1), (1, 0, -1), (1, 0, 1),
+        (0, -1, -1), (0, -1, 1), (0, 1, -1), (0, 1, 1),
+        (-1, -1, -1), (-1, -1, 1), (-1, 1, -1), (-1, 1, 1),
+        (1, -1, -1), (1, -1, 1), (1, 1, -1), (1, 1, 1),
+    ];
+
+    for i in 0..n {
+        let p = pos[i];
+        let cx = (p[0] as f64 * inv_cell).floor() as i64;
+        let cy = (p[1] as f64 * inv_cell).floor() as i64;
+        let cz = (p[2] as f64 * inv_cell).floor() as i64;
+
+        let mut found: Option<u32> = None;
+
+        'search: for &(dx, dy, dz) in &NEIGHBORS {
+            let bucket = hash_cell(cx + dx, cy + dy, cz + dz, mask);
+            let mut cur = head[bucket];
+            while cur != -1 {
+                let u_idx = cur as usize;
+                let orig = unique_indices[u_idx] as usize;
+                let q = pos[orig];
+                let d0 = p[0] - q[0];
+                let d1 = p[1] - q[1];
+                let d2 = p[2] - q[2];
+                if d0 * d0 + d1 * d1 + d2 * d2 <= eps2 {
+                    let mut ok = true;
+                    if let Some(us) = uvs {
+                        let du = us[i][0] - us[orig][0];
+                        let dv = us[i][1] - us[orig][1];
+                        if du * du + dv * dv > uv_eps2 {
+                            ok = false;
+                        }
+                    }
+                    if ok {
+                        if let Some(ns) = norms {
+                            let na = ns[i];
+                            let nb = ns[orig];
+                            if na[0] * nb[0] + na[1] * nb[1] + na[2] * nb[2] < norm_dot_min {
+                                ok = false;
+                            }
+                        }
+                    }
+                    if ok {
+                        if let Some(cs) = cols {
+                            let ca = cs[i];
+                            let cb = cs[orig];
+                            let dc = (ca[0] - cb[0]).powi(2)
+                                + (ca[1] - cb[1]).powi(2)
+                                + (ca[2] - cb[2]).powi(2)
+                                + (ca[3] - cb[3]).powi(2);
+                            if dc > col_eps2 {
+                                ok = false;
+                            }
+                        }
+                    }
+                    if ok {
+                        found = Some(u_idx as u32);
+                        break 'search;
+                    }
+                }
+                cur = next[u_idx];
+            }
+        }
+
+        if let Some(new_id) = found {
+            remap[i] = new_id;
+        } else {
+            let new_id = unique_indices.len() as u32;
+            unique_indices.push(i as u32);
+            let bucket = hash_cell(cx, cy, cz, mask);
+            next.push(head[bucket]);
+            head[bucket] = new_id as i32;
+            remap[i] = new_id;
+        }
+    }
+
+    let unique_count = unique_indices.len();
+    let removed = n - unique_count;
+    if removed == 0 {
+        return 0;
+    }
+
+    for (dst, &src_u32) in unique_indices.iter().enumerate() {
+        prim.positions[dst] = prim.positions[src_u32 as usize];
+    }
+    prim.positions.truncate(unique_count);
+
+    if let Some(ref mut ns) = prim.normals {
+        for (dst, &src_u32) in unique_indices.iter().enumerate() {
+            ns[dst] = ns[src_u32 as usize];
+        }
+        ns.truncate(unique_count);
+    }
+    if let Some(ref mut us) = prim.uvs {
+        for (dst, &src_u32) in unique_indices.iter().enumerate() {
+            us[dst] = us[src_u32 as usize];
+        }
+        us.truncate(unique_count);
+    }
+    if let Some(ref mut cs) = prim.colors {
+        for (dst, &src_u32) in unique_indices.iter().enumerate() {
+            cs[dst] = cs[src_u32 as usize];
+        }
+        cs.truncate(unique_count);
+    }
+
+    // Remap indices and drop degenerate triangles created by tolerance collapse
+    let mut write_idx = 0usize;
+    let tri_count = prim.indices.len() / 3;
+    for t in 0..tri_count {
+        let a = remap[prim.indices[t * 3] as usize];
+        let b = remap[prim.indices[t * 3 + 1] as usize];
+        let c = remap[prim.indices[t * 3 + 2] as usize];
+        if a != b && b != c && c != a {
+            prim.indices[write_idx] = a;
+            prim.indices[write_idx + 1] = b;
+            prim.indices[write_idx + 2] = c;
+            write_idx += 3;
+        }
+    }
+    prim.indices.truncate(write_idx);
+
+    removed
+}
+
+/// Remove unreferenced vertices and degenerate triangles in O(V + I) linear time.
+/// Returns the number of vertices removed.
+pub fn compact_prim(prim: &mut MeshPrim) -> usize {
+    let vcount = prim.positions.len();
+    if vcount == 0 {
+        prim.indices.clear();
+        return 0;
+    }
+
+    // Filter degenerate and out-of-bounds triangles, assign compact vertex IDs in first-use order
+    let mut remap: Vec<u32> = vec![u32::MAX; vcount];
+    let mut order: Vec<u32> = Vec::with_capacity(vcount);
+    let mut write_idx = 0usize;
+    let tri_count = prim.indices.len() / 3;
+
+    for t in 0..tri_count {
+        let a = prim.indices[t * 3];
+        let b = prim.indices[t * 3 + 1];
+        let c = prim.indices[t * 3 + 2];
+        if a == b || b == c || c == a {
+            continue;
+        }
+        if (a as usize) >= vcount || (b as usize) >= vcount || (c as usize) >= vcount {
+            continue;
+        }
+        let mut map_v = |v: u32| -> u32 {
+            let slot = &mut remap[v as usize];
+            if *slot == u32::MAX {
+                let id = order.len() as u32;
+                *slot = id;
+                order.push(v);
+                id
+            } else {
+                *slot
+            }
+        };
+        let na = map_v(a);
+        let nb = map_v(b);
+        let nc = map_v(c);
+        prim.indices[write_idx] = na;
+        prim.indices[write_idx + 1] = nb;
+        prim.indices[write_idx + 2] = nc;
+        write_idx += 3;
+    }
+    prim.indices.truncate(write_idx);
+
+    let new_vcount = order.len();
+    let removed = vcount - new_vcount;
+
+    // Reorder attributes to match compact first-use order (also improves vertex fetch locality!)
+    let mut new_pos = Vec::with_capacity(new_vcount);
+    for &old in &order {
+        new_pos.push(prim.positions[old as usize]);
+    }
+    prim.positions = new_pos;
+
+    if let Some(ref ns) = prim.normals {
+        let mut new_ns = Vec::with_capacity(new_vcount);
+        for &old in &order {
+            new_ns.push(ns[old as usize]);
+        }
+        prim.normals = Some(new_ns);
+    }
+    if let Some(ref us) = prim.uvs {
+        let mut new_us = Vec::with_capacity(new_vcount);
+        for &old in &order {
+            new_us.push(us[old as usize]);
+        }
+        prim.uvs = Some(new_us);
+    }
+    if let Some(ref cs) = prim.colors {
+        let mut new_cs = Vec::with_capacity(new_vcount);
+        for &old in &order {
+            new_cs.push(cs[old as usize]);
+        }
+        prim.colors = Some(new_cs);
+    }
+
+    removed
+}
+
+impl Scene {
+    /// Merge primitives sharing the same material into one primitive per material.
+    pub fn join_by_material(&mut self) {
+        join_by_material(self);
+    }
+
+    /// Exact-weld every primitive in the scene (parallel across primitives on native).
+    pub fn weld_exact(&mut self) -> usize {
+        run_on_prims(&mut self.primitives, weld_exact)
+    }
+
+    /// Tolerance-weld every primitive in the scene (parallel across primitives on native).
+    pub fn weld_tolerance(&mut self, eps: f32) -> usize {
+        run_on_prims(&mut self.primitives, |p| weld_tolerance(p, eps))
+    }
+
+    /// Compact every primitive in the scene (parallel across primitives on native).
+    pub fn compact(&mut self) -> usize {
+        run_on_prims(&mut self.primitives, compact_prim)
+    }
+}
+
+fn run_on_prims<F: Fn(&mut MeshPrim) -> usize + Sync>(prims: &mut [MeshPrim], f: F) -> usize {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if prims.len() >= 2 {
+            let mut total = 0usize;
+            std::thread::scope(|s| {
+                let handles: Vec<_> = prims.iter_mut().map(|p| s.spawn(|| f(p))).collect();
+                for h in handles {
+                    total += h.join().unwrap();
+                }
+            });
+            return total;
+        }
+    }
+    prims.iter_mut().map(f).sum()
+}
