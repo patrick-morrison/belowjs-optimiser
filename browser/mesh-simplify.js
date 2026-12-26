@@ -500,98 +500,106 @@ export async function fastWeldDocument(document, { weld, compactPrimitive } = {}
             }
 
             const numAttrs = attrViews.length;
-            const tableSize = nextPowerOfTwo(Math.ceil(srcVertexCount * 1.25));
+            const loadFactor = srcVertexCount <= 2000000 ? 2.0 : 1.25;
+            const tableSize = nextPowerOfTwo(Math.ceil(srcVertexCount * loadFactor));
             const hashMask = tableSize - 1;
+            // Store (vertexIndex + 1) so 0 = empty with zero fill() overhead!
             const table = new Uint32Array(tableSize);
-            table.fill(EMPTY_U32);
+            // 8-bit hash fingerprint filters >99.6% of collisions before random DRAM attribute reads.
+            const tags = new Uint8Array(tableSize);
             const writeMap = new Uint32Array(srcVertexCount);
-            writeMap.fill(EMPTY_U32);
 
             let dstVertexCount = 0;
-            const M = 1540483477;
 
-            // Fast inline specialized path for the 2 dominant photogrammetry layouts:
-            // - POSITION + TEXCOORD_0 (5 u32 words)
-            // - POSITION + NORMAL + TEXCOORD_0 (8 u32 words)
-            let totalWords = 0;
-            for (let a = 0; a < numAttrs; a++) totalWords += attrViews[a].words;
-
+            // Sequential vertex scan (hardware prefetcher at peak DRAM bandwidth instead of
+            // random index-array chasing) with parallel dot-product hash + Murmur3 finalizer.
             if (numAttrs === 2 && attrViews[0].words === 3 && attrViews[1].words === 2) {
                 const a0 = attrViews[0].u32, a1 = attrViews[1].u32;
-                for (let i = 0; i < srcIndicesCount; i++) {
-                    const v = srcIndicesArray ? srcIndicesArray[i] : i;
-                    if (writeMap[v] !== EMPTY_U32) continue;
+                for (let v = 0; v < srcVertexCount; v++) {
                     const o0 = v * 3, o1 = v * 2;
                     const w0 = a0[o0], w1 = a0[o0 + 1], w2 = a0[o0 + 2];
                     const w3 = a1[o1], w4 = a1[o1 + 1];
-                    let h = 0;
-                    let k;
-                    k = Math.imul(w0, M); k ^= k >>> 24; k = Math.imul(k, M); h = Math.imul(h, M) ^ k;
-                    k = Math.imul(w1, M); k ^= k >>> 24; k = Math.imul(k, M); h = Math.imul(h, M) ^ k;
-                    k = Math.imul(w2, M); k ^= k >>> 24; k = Math.imul(k, M); h = Math.imul(h, M) ^ k;
-                    k = Math.imul(w3, M); k ^= k >>> 24; k = Math.imul(k, M); h = Math.imul(h, M) ^ k;
-                    k = Math.imul(w4, M); k ^= k >>> 24; k = Math.imul(k, M); h = Math.imul(h, M) ^ k;
+                    let h = (
+                        Math.imul(w0, 0x9e3779b1) ^
+                        Math.imul(w1, 0x85ebca77) ^
+                        Math.imul(w2, 0xc2b2ae3d) ^
+                        Math.imul(w3, 0x27d4eb2f) ^
+                        Math.imul(w4, 0x165667b1)
+                    ) | 0;
+                    h ^= h >>> 16;
+                    h = Math.imul(h, 0x85ebca6b);
+                    h ^= h >>> 13;
+                    const tag = (h >>> 24) & 0xff;
                     let bucket = h & hashMask;
                     let probe = 0;
                     while (true) {
-                        const item = table[bucket];
-                        if (item === EMPTY_U32) {
-                            table[bucket] = v;
+                        const raw = table[bucket];
+                        if (raw === 0) {
+                            table[bucket] = v + 1;
+                            tags[bucket] = tag;
                             writeMap[v] = dstVertexCount++;
                             break;
                         }
-                        const io0 = item * 3, io1 = item * 2;
-                        if (a0[io0] === w0 && a0[io0 + 1] === w1 && a0[io0 + 2] === w2 &&
-                            a1[io1] === w3 && a1[io1 + 1] === w4) {
-                            writeMap[v] = writeMap[item];
-                            break;
+                        if (tags[bucket] === tag) {
+                            const item = raw - 1;
+                            const io0 = item * 3, io1 = item * 2;
+                            if (a0[io0] === w0 && a0[io0 + 1] === w1 && a0[io0 + 2] === w2 &&
+                                a1[io1] === w3 && a1[io1 + 1] === w4) {
+                                writeMap[v] = writeMap[item];
+                                break;
+                            }
                         }
                         bucket = (bucket + ++probe) & hashMask;
                     }
                 }
             } else if (numAttrs === 3 && attrViews[0].words === 3 && attrViews[1].words === 3 && attrViews[2].words === 2) {
                 const a0 = attrViews[0].u32, a1 = attrViews[1].u32, a2 = attrViews[2].u32;
-                for (let i = 0; i < srcIndicesCount; i++) {
-                    const v = srcIndicesArray ? srcIndicesArray[i] : i;
-                    if (writeMap[v] !== EMPTY_U32) continue;
-                    const o0 = v * 3, o1 = v * 3, o2 = v * 2;
+                for (let v = 0; v < srcVertexCount; v++) {
+                    const o0 = v * 3, o2 = v * 2;
                     const w0 = a0[o0], w1 = a0[o0 + 1], w2 = a0[o0 + 2];
-                    const w3 = a1[o1], w4 = a1[o1 + 1], w5 = a1[o1 + 2];
+                    const w3 = a1[o0], w4 = a1[o0 + 1], w5 = a1[o0 + 2];
                     const w6 = a2[o2], w7 = a2[o2 + 1];
-                    let h = 0;
-                    let k;
-                    k = Math.imul(w0, M); k ^= k >>> 24; k = Math.imul(k, M); h = Math.imul(h, M) ^ k;
-                    k = Math.imul(w1, M); k ^= k >>> 24; k = Math.imul(k, M); h = Math.imul(h, M) ^ k;
-                    k = Math.imul(w2, M); k ^= k >>> 24; k = Math.imul(k, M); h = Math.imul(h, M) ^ k;
-                    k = Math.imul(w3, M); k ^= k >>> 24; k = Math.imul(k, M); h = Math.imul(h, M) ^ k;
-                    k = Math.imul(w4, M); k ^= k >>> 24; k = Math.imul(k, M); h = Math.imul(h, M) ^ k;
-                    k = Math.imul(w5, M); k ^= k >>> 24; k = Math.imul(k, M); h = Math.imul(h, M) ^ k;
-                    k = Math.imul(w6, M); k ^= k >>> 24; k = Math.imul(k, M); h = Math.imul(h, M) ^ k;
-                    k = Math.imul(w7, M); k ^= k >>> 24; k = Math.imul(k, M); h = Math.imul(h, M) ^ k;
+                    let h = (
+                        Math.imul(w0, 0x9e3779b1) ^
+                        Math.imul(w1, 0x85ebca77) ^
+                        Math.imul(w2, 0xc2b2ae3d) ^
+                        Math.imul(w3, 0x27d4eb2f) ^
+                        Math.imul(w4, 0x165667b1) ^
+                        Math.imul(w5, 0x7feb352d) ^
+                        Math.imul(w6, 0x846ca68b) ^
+                        Math.imul(w7, 0xd4f41559)
+                    ) | 0;
+                    h ^= h >>> 16;
+                    h = Math.imul(h, 0x85ebca6b);
+                    h ^= h >>> 13;
+                    const tag = (h >>> 24) & 0xff;
                     let bucket = h & hashMask;
                     let probe = 0;
                     while (true) {
-                        const item = table[bucket];
-                        if (item === EMPTY_U32) {
-                            table[bucket] = v;
+                        const raw = table[bucket];
+                        if (raw === 0) {
+                            table[bucket] = v + 1;
+                            tags[bucket] = tag;
                             writeMap[v] = dstVertexCount++;
                             break;
                         }
-                        const io0 = item * 3, io1 = item * 3, io2 = item * 2;
-                        if (a0[io0] === w0 && a0[io0 + 1] === w1 && a0[io0 + 2] === w2 &&
-                            a1[io1] === w3 && a1[io1 + 1] === w4 && a1[io1 + 2] === w5 &&
-                            a2[io2] === w6 && a2[io2 + 1] === w7) {
-                            writeMap[v] = writeMap[item];
-                            break;
+                        if (tags[bucket] === tag) {
+                            const item = raw - 1;
+                            const io0 = item * 3, io2 = item * 2;
+                            if (a0[io0] === w0 && a0[io0 + 1] === w1 && a0[io0 + 2] === w2 &&
+                                a1[io0] === w3 && a1[io0 + 1] === w4 && a1[io0 + 2] === w5 &&
+                                a2[io2] === w6 && a2[io2 + 1] === w7) {
+                                writeMap[v] = writeMap[item];
+                                break;
+                            }
                         }
                         bucket = (bucket + ++probe) & hashMask;
                     }
                 }
             } else {
-                // General u32-aligned path (still zero byte copies!).
-                for (let i = 0; i < srcIndicesCount; i++) {
-                    const v = srcIndicesArray ? srcIndicesArray[i] : i;
-                    if (writeMap[v] !== EMPTY_U32) continue;
+                // General u32-aligned sequential path with 8-bit tag filter.
+                const M = 1540483477;
+                for (let v = 0; v < srcVertexCount; v++) {
                     let h = 0;
                     for (let a = 0; a < numAttrs; a++) {
                         const { u32, words } = attrViews[a];
@@ -603,31 +611,36 @@ export async function fastWeldDocument(document, { weld, compactPrimitive } = {}
                             h = Math.imul(h, M) ^ k;
                         }
                     }
+                    const tag = (h >>> 24) & 0xff;
                     let bucket = h & hashMask;
                     let probe = 0;
                     while (true) {
-                        const item = table[bucket];
-                        if (item === EMPTY_U32) {
-                            table[bucket] = v;
+                        const raw = table[bucket];
+                        if (raw === 0) {
+                            table[bucket] = v + 1;
+                            tags[bucket] = tag;
                             writeMap[v] = dstVertexCount++;
                             break;
                         }
-                        let equal = true;
-                        for (let a = 0; a < numAttrs; a++) {
-                            const { u32, words } = attrViews[a];
-                            const offA = item * words;
-                            const offB = v * words;
-                            for (let j = 0; j < words; j++) {
-                                if (u32[offA + j] !== u32[offB + j]) {
-                                    equal = false;
-                                    break;
+                        if (tags[bucket] === tag) {
+                            const item = raw - 1;
+                            let equal = true;
+                            for (let a = 0; a < numAttrs; a++) {
+                                const { u32, words } = attrViews[a];
+                                const offA = item * words;
+                                const offB = v * words;
+                                for (let j = 0; j < words; j++) {
+                                    if (u32[offA + j] !== u32[offB + j]) {
+                                        equal = false;
+                                        break;
+                                    }
                                 }
+                                if (!equal) break;
                             }
-                            if (!equal) break;
-                        }
-                        if (equal) {
-                            writeMap[v] = writeMap[item];
-                            break;
+                            if (equal) {
+                                writeMap[v] = writeMap[item];
+                                break;
+                            }
                         }
                         bucket = (bucket + ++probe) & hashMask;
                     }
@@ -718,14 +731,117 @@ export async function simplifyDocumentJoint(document, targetPolygons, { MeshoptS
             }
         }
 
-        let result = srcIndices;
+        let workIndices = srcIndices;
+        const srcTriCount = srcIndices.length / 3;
+        const targetTris = Math.max(0, Math.floor(targetPolygons - lockedPolygons));
+        // Spatial-chunked LockBorder pre-simplify for giant single-prim meshes (>=6M tris):
+        // Splits along longest axis into L3-cache-friendly slabs, simplifies each slab to 1.5x target
+        // with LockBorder (mathematically crack-free on slab boundaries), then finishes globally.
+        if (srcTriCount >= 6000000 && targetTris > 0 && targetTris * 1.5 < srcTriCount * 0.8) {
+            const numChunks = srcTriCount >= 9000000 ? 8 : 16;
+            const vc = positions.length / 3;
+            let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity, minZ = Infinity, maxZ = -Infinity;
+            const step = Math.max(1, (vc / 16384) | 0);
+            for (let v = 0; v < vc; v += step) {
+                const o = v * 3;
+                const x = positions[o], y = positions[o + 1], z = positions[o + 2];
+                if (x < minX) minX = x; if (x > maxX) maxX = x;
+                if (y < minY) minY = y; if (y > maxY) maxY = y;
+                if (z < minZ) minZ = z; if (z > maxZ) maxZ = z;
+            }
+            const dx = maxX - minX, dy = maxY - minY, dz = maxZ - minZ;
+            const axis = dx >= dy && dx >= dz ? 0 : (dy >= dz ? 1 : 2);
+            const minA = axis === 0 ? minX : (axis === 1 ? minY : minZ);
+            const span = axis === 0 ? dx : (axis === 1 ? dy : dz);
+            if (span > 0) {
+                const invSpan = numChunks / span;
+                const counts = new Uint32Array(numChunks);
+                const bins = new Uint8Array(srcTriCount);
+                for (let t = 0; t < srcTriCount; t++) {
+                    const s = t * 3;
+                    const cent = (positions[srcIndices[s] * 3 + axis] + positions[srcIndices[s + 1] * 3 + axis] + positions[srcIndices[s + 2] * 3 + axis]) * (1 / 3);
+                    let bin = ((cent - minA) * invSpan) | 0;
+                    if (bin < 0) bin = 0; else if (bin >= numChunks) bin = numChunks - 1;
+                    bins[t] = bin;
+                    counts[bin] += 3;
+                }
+                const chunks = new Array(numChunks);
+                for (let k = 0; k < numChunks; k++) chunks[k] = new Uint32Array(counts[k]);
+                const cursors = new Uint32Array(numChunks);
+                for (let t = 0; t < srcTriCount; t++) {
+                    const k = bins[t];
+                    const o = cursors[k];
+                    const dst = chunks[k];
+                    const s = t * 3;
+                    dst[o] = srcIndices[s];
+                    dst[o + 1] = srcIndices[s + 1];
+                    dst[o + 2] = srcIndices[s + 2];
+                    cursors[k] = o + 3;
+                }
+                const remap = new Int32Array(vc).fill(-1);
+                const outChunks = [];
+                let outLen = 0;
+                const ratio = (targetTris * 1.5) / srcTriCount;
+                for (let k = 0; k < numChunks; k++) {
+                    const cIdx = chunks[k];
+                    chunks[k] = null;
+                    if (cIdx.length === 0) continue;
+                    onProgress(`Simplifying region ${k + 1}/${numChunks}...`);
+                    const localIdx = new Uint32Array(cIdx.length);
+                    const back = [];
+                    for (let i = 0; i < cIdx.length; i++) {
+                        const gv = cIdx[i];
+                        let lv = remap[gv];
+                        if (lv === -1) {
+                            lv = back.length;
+                            remap[gv] = lv;
+                            back.push(gv);
+                        }
+                        localIdx[i] = lv;
+                    }
+                    const lvc = back.length;
+                    const localPos = new Float32Array(lvc * 3);
+                    for (let lv = 0; lv < lvc; lv++) {
+                        const gv = back[lv];
+                        remap[gv] = -1;
+                        const s = gv * 3, d = lv * 3;
+                        localPos[d] = positions[s];
+                        localPos[d + 1] = positions[s + 1];
+                        localPos[d + 2] = positions[s + 2];
+                    }
+                    const tgt = Math.max(3, Math.floor((cIdx.length / 3) * ratio) * 3);
+                    const [res] = MeshoptSimplifier.simplify(
+                        localIdx,
+                        localPos,
+                        3,
+                        Math.min(tgt, localIdx.length),
+                        errorLimits[0],
+                        ['LockBorder']
+                    );
+                    for (let i = 0; i < res.length; i++) res[i] = back[res[i]];
+                    outChunks.push(res);
+                    outLen += res.length;
+                }
+                const merged = new Uint32Array(outLen);
+                let mo = 0;
+                for (let k = 0; k < outChunks.length; k++) {
+                    merged.set(outChunks[k], mo);
+                    mo += outChunks[k].length;
+                    outChunks[k] = null;
+                }
+                workIndices = merged;
+            }
+        }
+
+        let result = workIndices;
+        const finalClampedTarget = Math.min(targetIndexCount, workIndices.length);
         for (let attempt = 0; attempt < errorLimits.length; attempt++) {
             onProgress(`Simplifying to ${targetPolygons.toLocaleString()} tris (attempt ${attempt + 1}/${errorLimits.length})...`);
             [result] = MeshoptSimplifier.simplify(
-                srcIndices,
+                workIndices,
                 positions,
                 3,
-                clampedTarget,
+                finalClampedTarget,
                 errorLimits[attempt],
                 ['LockBorder', 'Permissive']
             );
@@ -746,27 +862,35 @@ export async function simplifyDocumentJoint(document, targetPolygons, { MeshoptS
         return { before: initialPolygons, after: countPolygonsFromDocument(document), crossPage: 0 };
     }
 
-    // Two-stage fast & memory-safe path for massive multi-page models (>10M tris, e.g. 20M-tri CUR01):
-    // Stage 1 simplifies each primitive independently with LockBorder down to ~2x targetPolygons,
-    // cutting peak WASM memory spike by ~5x (avoiding WASM32 OOM in browsers!) and running 2x faster.
-    // Stage 2 then runs joint simplifyWithAttributes([u, v, primIndex]) across all pages to hit the
-    // exact target with zero cracks and zero cross-page triangles.
+    // Two-stage fast & memory-safe path for large multi-page models (>4M tris, e.g. jarvenkari 6.85M, CUR01 20M):
+    // Stage 1 simplifies each primitive independently with LockBorder down to 1.5x targetPolygons
+    // WITHOUT copying/compacting attribute arrays!
+    // Stage 2 builds its compact joint buffer directly from ONLY the surviving vertices via backLists,
+    // copying attributes once instead of twice, and cuts peak WASM memory spike by 4x-5x!
     let simplifiableTris = 0;
     for (let k = 0; k < entries.length; k++) {
         simplifiableTris += entries[k].prim.getIndices().getCount() / 3;
     }
     const lockedPolygons = initialPolygons - simplifiableTris;
-    const preStageTargetTotal = Math.max(0, Math.floor(targetPolygons - lockedPolygons)) * 2;
-    if (simplifiableTris > 10000000 && preStageTargetTotal > 0 && preStageTargetTotal < simplifiableTris * 0.8) {
+    const preStageTargetTotal = Math.max(0, Math.floor((targetPolygons - lockedPolygons) * 1.5));
+    let stage1Indices = null;
+    let backLists = null;
+    if (simplifiableTris > 4000000 && preStageTargetTotal > 0 && preStageTargetTotal < simplifiableTris * 0.8) {
         const ratio = preStageTargetTotal / simplifiableTris;
+        stage1Indices = new Array(entries.length);
         for (let k = 0; k < entries.length; k++) {
             const { prim } = entries[k];
             const position = prim.getAttribute('POSITION');
-            if (position.getComponentType() !== FLOAT_COMPONENT_TYPE || position.getNormalized()) continue;
-            const oldIndices = prim.getIndices();
-            const srcIndices = oldIndices.getArray();
+            const srcIndices = prim.getIndices().getArray();
+            if (position.getComponentType() !== FLOAT_COMPONENT_TYPE || position.getNormalized()) {
+                stage1Indices[k] = srcIndices;
+                continue;
+            }
             const targetIdx = Math.max(3, Math.floor((srcIndices.length / 3) * ratio) * 3);
-            if (targetIdx >= srcIndices.length) continue;
+            if (targetIdx >= srcIndices.length) {
+                stage1Indices[k] = srcIndices;
+                continue;
+            }
             onProgress(`Simplifying page ${k + 1}/${entries.length}...`);
             const [res] = MeshoptSimplifier.simplify(
                 srcIndices,
@@ -774,29 +898,46 @@ export async function simplifyDocumentJoint(document, targetPolygons, { MeshoptS
                 3,
                 targetIdx,
                 errorLimits[0],
-                ['LockBorder', 'Permissive']
+                ['LockBorder']
             );
-            const acc = document.createAccessor()
-                .setType('SCALAR')
-                .setArray(res instanceof Uint32Array || res instanceof Uint16Array ? res : new Uint32Array(res));
-            const buf = oldIndices.getBuffer();
-            if (buf) acc.setBuffer(buf);
-            prim.setIndices(acc);
-            if (isUnsharedAccessor(oldIndices)) oldIndices.dispose();
-            fastCompactPrimitive(document, prim, null, 0, compactPrimitive);
+            stage1Indices[k] = res;
         }
     }
 
     // Multi-page joint simplification path:
     // - Direct typed-array reads & identity-matrix memcpy.
+    // - When two-stage ran, compacts ONLY vertices referenced by stage1Indices (zero Stage 1 attr copy!).
     // - Two-pass pre-sized Uint32Array scatter (zero JS array push resizing/GC).
     // - fastCompactPrimitive (zero per-attribute Uint8Array).
     let vertexCount = 0;
     let indexCount = 0;
-    for (let k = 0; k < entries.length; k++) {
-        const { prim } = entries[k];
-        vertexCount += prim.getAttribute('POSITION').getCount();
-        indexCount += prim.getIndices().getCount();
+    let remaps = null;
+    if (stage1Indices) {
+        remaps = new Array(entries.length);
+        backLists = new Array(entries.length);
+        for (let k = 0; k < entries.length; k++) {
+            const ri = stage1Indices[k];
+            const n = entries[k].prim.getAttribute('POSITION').getCount();
+            const rm = new Int32Array(n).fill(-1);
+            const bl = [];
+            for (let i = 0, len = ri.length; i < len; i++) {
+                const v = ri[i];
+                if (rm[v] === -1) {
+                    rm[v] = bl.length;
+                    bl.push(v);
+                }
+            }
+            remaps[k] = rm;
+            backLists[k] = new Uint32Array(bl);
+            vertexCount += bl.length;
+            indexCount += ri.length;
+        }
+    } else {
+        for (let k = 0; k < entries.length; k++) {
+            const { prim } = entries[k];
+            vertexCount += prim.getAttribute('POSITION').getCount();
+            indexCount += prim.getIndices().getCount();
+        }
     }
 
     let positions = new Float32Array(vertexCount * 3);
@@ -816,70 +957,139 @@ export async function simplifyDocumentJoint(document, targetPolygons, { MeshoptS
         const { prim, matrix } = entries[primIndex];
         const position = prim.getAttribute('POSITION');
         const uv = prim.getAttribute('TEXCOORD_0');
-        const count = position.getCount();
+        const isPosFloat = position.getComponentType() === FLOAT_COMPONENT_TYPE && !position.getNormalized();
+        const isId = isIdentityMatrix(matrix);
         baseVertex[primIndex] = vertexOffset;
 
-        const isPosFloat = position.getComponentType() === FLOAT_COMPONENT_TYPE && !position.getNormalized();
-        if (isPosFloat && isIdentityMatrix(matrix)) {
-            positions.set(position.getArray(), vertexOffset * 3);
-        } else if (isPosFloat) {
-            const srcPos = position.getArray();
-            for (let i = 0; i < count; i++) {
-                const s = i * 3;
-                const d = (vertexOffset + i) * 3;
-                const x = srcPos[s], y = srcPos[s + 1], z = srcPos[s + 2];
-                positions[d] = matrix[0] * x + matrix[4] * y + matrix[8] * z + matrix[12];
-                positions[d + 1] = matrix[1] * x + matrix[5] * y + matrix[9] * z + matrix[13];
-                positions[d + 2] = matrix[2] * x + matrix[6] * y + matrix[10] * z + matrix[14];
+        if (backLists) {
+            const bl = backLists[primIndex];
+            const rm = remaps[primIndex];
+            const ri = stage1Indices[primIndex];
+            const count = bl.length;
+            if (isPosFloat && isId) {
+                const srcPos = position.getArray();
+                for (let lv = 0; lv < count; lv++) {
+                    const s = bl[lv] * 3;
+                    const d = (vertexOffset + lv) * 3;
+                    positions[d] = srcPos[s];
+                    positions[d + 1] = srcPos[s + 1];
+                    positions[d + 2] = srcPos[s + 2];
+                }
+            } else if (isPosFloat) {
+                const srcPos = position.getArray();
+                for (let lv = 0; lv < count; lv++) {
+                    const s = bl[lv] * 3;
+                    const d = (vertexOffset + lv) * 3;
+                    const x = srcPos[s], y = srcPos[s + 1], z = srcPos[s + 2];
+                    positions[d] = matrix[0] * x + matrix[4] * y + matrix[8] * z + matrix[12];
+                    positions[d + 1] = matrix[1] * x + matrix[5] * y + matrix[9] * z + matrix[13];
+                    positions[d + 2] = matrix[2] * x + matrix[6] * y + matrix[10] * z + matrix[14];
+                }
+            } else {
+                for (let lv = 0; lv < count; lv++) {
+                    position.getElement(bl[lv], point);
+                    const d = (vertexOffset + lv) * 3;
+                    const x = point[0], y = point[1], z = point[2];
+                    positions[d] = matrix[0] * x + matrix[4] * y + matrix[8] * z + matrix[12];
+                    positions[d + 1] = matrix[1] * x + matrix[5] * y + matrix[9] * z + matrix[13];
+                    positions[d + 2] = matrix[2] * x + matrix[6] * y + matrix[10] * z + matrix[14];
+                }
             }
+            if (uv && uv.getComponentType() === FLOAT_COMPONENT_TYPE && !uv.getNormalized()) {
+                const srcUv = uv.getArray();
+                for (let lv = 0; lv < count; lv++) {
+                    const s = bl[lv] * 2;
+                    const d = (vertexOffset + lv) * 3;
+                    attributes[d] = srcUv[s];
+                    attributes[d + 1] = srcUv[s + 1];
+                    attributes[d + 2] = primIndex;
+                    owner[vertexOffset + lv] = primIndex;
+                }
+            } else if (uv) {
+                for (let lv = 0; lv < count; lv++) {
+                    uv.getElement(bl[lv], point);
+                    const d = (vertexOffset + lv) * 3;
+                    attributes[d] = point[0];
+                    attributes[d + 1] = point[1];
+                    attributes[d + 2] = primIndex;
+                    owner[vertexOffset + lv] = primIndex;
+                }
+            } else {
+                for (let lv = 0; lv < count; lv++) {
+                    attributes[(vertexOffset + lv) * 3 + 2] = primIndex;
+                    owner[vertexOffset + lv] = primIndex;
+                }
+            }
+            for (let i = 0, n = ri.length; i < n; i++) {
+                indices[indexOffset + i] = rm[ri[i]] + vertexOffset;
+            }
+            remaps[primIndex] = null;
+            stage1Indices[primIndex] = null;
+            vertexOffset += count;
+            indexOffset += ri.length;
         } else {
-            for (let i = 0; i < count; i++) {
-                position.getElement(i, point);
-                const d = (vertexOffset + i) * 3;
-                const x = point[0], y = point[1], z = point[2];
-                positions[d] = matrix[0] * x + matrix[4] * y + matrix[8] * z + matrix[12];
-                positions[d + 1] = matrix[1] * x + matrix[5] * y + matrix[9] * z + matrix[13];
-                positions[d + 2] = matrix[2] * x + matrix[6] * y + matrix[10] * z + matrix[14];
+            const count = position.getCount();
+            if (isPosFloat && isId) {
+                positions.set(position.getArray(), vertexOffset * 3);
+            } else if (isPosFloat) {
+                const srcPos = position.getArray();
+                for (let i = 0; i < count; i++) {
+                    const s = i * 3;
+                    const d = (vertexOffset + i) * 3;
+                    const x = srcPos[s], y = srcPos[s + 1], z = srcPos[s + 2];
+                    positions[d] = matrix[0] * x + matrix[4] * y + matrix[8] * z + matrix[12];
+                    positions[d + 1] = matrix[1] * x + matrix[5] * y + matrix[9] * z + matrix[13];
+                    positions[d + 2] = matrix[2] * x + matrix[6] * y + matrix[10] * z + matrix[14];
+                }
+            } else {
+                for (let i = 0; i < count; i++) {
+                    position.getElement(i, point);
+                    const d = (vertexOffset + i) * 3;
+                    const x = point[0], y = point[1], z = point[2];
+                    positions[d] = matrix[0] * x + matrix[4] * y + matrix[8] * z + matrix[12];
+                    positions[d + 1] = matrix[1] * x + matrix[5] * y + matrix[9] * z + matrix[13];
+                    positions[d + 2] = matrix[2] * x + matrix[6] * y + matrix[10] * z + matrix[14];
+                }
             }
+            if (uv && uv.getComponentType() === FLOAT_COMPONENT_TYPE && !uv.getNormalized()) {
+                const srcUv = uv.getArray();
+                for (let i = 0; i < count; i++) {
+                    const d = (vertexOffset + i) * 3;
+                    const s = i * 2;
+                    attributes[d] = srcUv[s];
+                    attributes[d + 1] = srcUv[s + 1];
+                    attributes[d + 2] = primIndex;
+                    owner[vertexOffset + i] = primIndex;
+                }
+            } else if (uv) {
+                for (let i = 0; i < count; i++) {
+                    uv.getElement(i, point);
+                    const d = (vertexOffset + i) * 3;
+                    attributes[d] = point[0];
+                    attributes[d + 1] = point[1];
+                    attributes[d + 2] = primIndex;
+                    owner[vertexOffset + i] = primIndex;
+                }
+            } else {
+                for (let i = 0; i < count; i++) {
+                    attributes[(vertexOffset + i) * 3 + 2] = primIndex;
+                    owner[vertexOffset + i] = primIndex;
+                }
+            }
+            const source = prim.getIndices().getArray();
+            if (vertexOffset === 0) {
+                indices.set(source, indexOffset);
+            } else {
+                for (let i = 0, n = source.length; i < n; i++) {
+                    indices[indexOffset + i] = source[i] + vertexOffset;
+                }
+            }
+            vertexOffset += count;
+            indexOffset += source.length;
         }
-
-        if (uv && uv.getComponentType() === FLOAT_COMPONENT_TYPE && !uv.getNormalized()) {
-            const srcUv = uv.getArray();
-            for (let i = 0; i < count; i++) {
-                const d = (vertexOffset + i) * 3;
-                const s = i * 2;
-                attributes[d] = srcUv[s];
-                attributes[d + 1] = srcUv[s + 1];
-                attributes[d + 2] = primIndex;
-                owner[vertexOffset + i] = primIndex;
-            }
-        } else if (uv) {
-            for (let i = 0; i < count; i++) {
-                uv.getElement(i, point);
-                const d = (vertexOffset + i) * 3;
-                attributes[d] = point[0];
-                attributes[d + 1] = point[1];
-                attributes[d + 2] = primIndex;
-                owner[vertexOffset + i] = primIndex;
-            }
-        } else {
-            for (let i = 0; i < count; i++) {
-                attributes[(vertexOffset + i) * 3 + 2] = primIndex;
-                owner[vertexOffset + i] = primIndex;
-            }
-        }
-
-        const source = prim.getIndices().getArray();
-        if (vertexOffset === 0) {
-            indices.set(source, indexOffset);
-        } else {
-            for (let i = 0, n = source.length; i < n; i++) {
-                indices[indexOffset + i] = source[i] + vertexOffset;
-            }
-        }
-        vertexOffset += count;
-        indexOffset += source.length;
     }
+    remaps = null;
+    stage1Indices = null;
 
     const targetIndexCount = Math.max(0, Math.floor(targetPolygons - lockedPolygons)) * 3;
     const clampedTarget = Math.min(targetIndexCount, indices.length);
@@ -923,19 +1133,38 @@ export async function simplifyDocumentJoint(document, targetPolygons, { MeshoptS
         perPrimitive[k] = new Uint32Array(counts[k]);
     }
     const cursors = new Uint32Array(entries.length);
-    for (let t = 0, n = result.length; t < n; t += 3) {
-        const a = result[t];
-        const k = owner[a];
-        const b = result[t + 1];
-        const c = result[t + 2];
-        if (owner[b] !== k || owner[c] !== k) continue;
-        const base = baseVertex[k];
-        const dst = perPrimitive[k];
-        const o = cursors[k];
-        dst[o] = a - base;
-        dst[o + 1] = b - base;
-        dst[o + 2] = c - base;
-        cursors[k] = o + 3;
+    if (backLists) {
+        for (let t = 0, n = result.length; t < n; t += 3) {
+            const a = result[t];
+            const k = owner[a];
+            const b = result[t + 1];
+            const c = result[t + 2];
+            if (owner[b] !== k || owner[c] !== k) continue;
+            const base = baseVertex[k];
+            const bl = backLists[k];
+            const dst = perPrimitive[k];
+            const o = cursors[k];
+            dst[o] = bl[a - base];
+            dst[o + 1] = bl[b - base];
+            dst[o + 2] = bl[c - base];
+            cursors[k] = o + 3;
+        }
+        backLists = null;
+    } else {
+        for (let t = 0, n = result.length; t < n; t += 3) {
+            const a = result[t];
+            const k = owner[a];
+            const b = result[t + 1];
+            const c = result[t + 2];
+            if (owner[b] !== k || owner[c] !== k) continue;
+            const base = baseVertex[k];
+            const dst = perPrimitive[k];
+            const o = cursors[k];
+            dst[o] = a - base;
+            dst[o + 1] = b - base;
+            dst[o + 2] = c - base;
+            cursors[k] = o + 3;
+        }
     }
     owner = null;
     baseVertex = null;

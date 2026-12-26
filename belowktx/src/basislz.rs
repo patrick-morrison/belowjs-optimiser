@@ -323,10 +323,13 @@ pub fn encode_basislz_inplace(
         rle_start: usize,
         mb_start: usize,
         mb_end: usize,
+        mb_rep_start: usize,
     }
     let mut slice_metas: Vec<SliceMeta> = Vec::with_capacity(slices.len());
     let mut rle_counts: Vec<u32> = Vec::with_capacity(slices.len() * 64 + 1024);
-    let mut all_mb_syms: Vec<(u16, u32)> = Vec::with_capacity(block_ep_idx.len() / 8 + 1024);
+    // Compact split storage: 2 bytes/symbol instead of 8 bytes/(u16, u32)!
+    let mut all_mb_syms: Vec<u16> = Vec::with_capacity(block_ep_idx.len() / 8 + 1024);
+    let mut all_mb_reps: Vec<u32> = Vec::with_capacity(block_ep_idx.len() / 32 + 256);
     let mut band_mb: Vec<u8> = Vec::new();
     let max_nx = slices.iter().map(|s| s.num_blocks_x).max().unwrap_or(0);
     band_mb.resize((max_nx + 1) / 2, 0);
@@ -340,6 +343,7 @@ pub fn encode_basislz_inplace(
         let sel_start = base;
         let rle_start = rle_counts.len();
         let mb_start = all_mb_syms.len();
+        let mb_rep_start = all_mb_reps.len();
 
         let mut prev_ep_pred: i32 = -1;
         let mut ep_pred_rep: u32 = 0;
@@ -387,37 +391,75 @@ pub fn encode_basislz_inplace(
             let mb_w = (nx + 1) / 2;
             for mbx in 0..mb_w {
                 let bx0 = mbx * 2;
-                let mut mb_bits: u32 = 0;
-                for dy in 0..2 {
-                    let cy = by0 + dy;
-                    for dx in 0..2 {
-                        let cx = bx0 + dx;
-                        let p = if cx < nx && cy < ny {
-                            ep_pred_mode(block_ep_idx, base, nx, cx, cy)
-                        } else {
-                            NO_ENDPOINT_PRED_INDEX
-                        };
-                        mb_bits |= p << (dx * 2 + dy * 4);
+                let mb_bits: u32 = if by0 > 0 && by0 + 1 < ny && bx0 > 0 && bx0 + 1 < nx {
+                    // Bounds-check-free interior fast path!
+                    let r0 = base + by0 * nx + bx0;
+                    let r1 = r0 + nx;
+                    let rm = r0 - nx;
+                    let p00 = unsafe {
+                        let c = *block_ep_idx.get_unchecked(r0);
+                        if *block_ep_idx.get_unchecked(r0 - 1) == c { 0u32 }
+                        else if *block_ep_idx.get_unchecked(rm) == c { 1u32 }
+                        else if *block_ep_idx.get_unchecked(rm - 1) == c { 2u32 }
+                        else { NO_ENDPOINT_PRED_INDEX }
+                    };
+                    let p10 = unsafe {
+                        let c = *block_ep_idx.get_unchecked(r0 + 1);
+                        if *block_ep_idx.get_unchecked(r0) == c { 0u32 }
+                        else if *block_ep_idx.get_unchecked(rm + 1) == c { 1u32 }
+                        else if *block_ep_idx.get_unchecked(rm) == c { 2u32 }
+                        else { NO_ENDPOINT_PRED_INDEX }
+                    };
+                    let p01 = unsafe {
+                        let c = *block_ep_idx.get_unchecked(r1);
+                        if *block_ep_idx.get_unchecked(r1 - 1) == c { 0u32 }
+                        else if *block_ep_idx.get_unchecked(r0) == c { 1u32 }
+                        else if *block_ep_idx.get_unchecked(r0 - 1) == c { 2u32 }
+                        else { NO_ENDPOINT_PRED_INDEX }
+                    };
+                    let p11 = unsafe {
+                        let c = *block_ep_idx.get_unchecked(r1 + 1);
+                        if *block_ep_idx.get_unchecked(r1) == c { 0u32 }
+                        else if *block_ep_idx.get_unchecked(r0 + 1) == c { 1u32 }
+                        else if *block_ep_idx.get_unchecked(r0) == c { 2u32 }
+                        else { NO_ENDPOINT_PRED_INDEX }
+                    };
+                    p00 | (p10 << 2) | (p01 << 4) | (p11 << 6)
+                } else {
+                    let mut mb: u32 = 0;
+                    for dy in 0..2 {
+                        let cy = by0 + dy;
+                        for dx in 0..2 {
+                            let cx = bx0 + dx;
+                            let p = if cx < nx && cy < ny {
+                                ep_pred_mode(block_ep_idx, base, nx, cx, cy)
+                            } else {
+                                NO_ENDPOINT_PRED_INDEX
+                            };
+                            mb |= p << (dx * 2 + dy * 4);
+                        }
                     }
-                }
-                band_mb[mbx] = mb_bits as u8;
+                    mb
+                };
+                unsafe { *band_mb.get_unchecked_mut(mbx) = mb_bits as u8; }
                 if mb_bits as i32 == prev_ep_pred {
                     ep_pred_rep += 1;
                 } else {
                     if ep_pred_rep > 0 {
                         if ep_pred_rep > ENDPOINT_PRED_MIN_REPEAT_COUNT {
                             ep_pred_hist[ENDPOINT_PRED_REPEAT_LAST_SYMBOL as usize] += 1;
-                            all_mb_syms.push((ENDPOINT_PRED_REPEAT_LAST_SYMBOL as u16, ep_pred_rep));
+                            all_mb_syms.push(ENDPOINT_PRED_REPEAT_LAST_SYMBOL as u16);
+                            all_mb_reps.push(ep_pred_rep);
                         } else {
                             ep_pred_hist[prev_ep_pred as usize] += ep_pred_rep;
                             for _ in 0..ep_pred_rep {
-                                all_mb_syms.push((prev_ep_pred as u16, 0));
+                                all_mb_syms.push(prev_ep_pred as u16);
                             }
                         }
                         ep_pred_rep = 0;
                     }
                     ep_pred_hist[mb_bits as usize] += 1;
-                    all_mb_syms.push((mb_bits as u16, 0));
+                    all_mb_syms.push(mb_bits as u16);
                     prev_ep_pred = mb_bits as i32;
                 }
             }
@@ -428,16 +470,21 @@ pub fn encode_basislz_inplace(
                 let row = base + by * nx;
                 let shift_base = dy * 4;
                 for bx in 0..nx {
-                    let cur_ep = block_ep_idx[row + bx] as i32;
-                    let pred = ((band_mb[bx >> 1] as u32) >> (shift_base + ((bx & 1) << 1))) & 3;
+                    let cur_ep = unsafe { *block_ep_idx.get_unchecked(row + bx) } as i32;
+                    let pred = ((unsafe { *band_mb.get_unchecked(bx >> 1) } as u32) >> (shift_base + ((bx & 1) << 1))) & 3;
                     if pred == NO_ENDPOINT_PRED_INDEX {
                         let mut d = cur_ep - prev_ep;
                         if d < 0 { d += n_ep as i32; }
-                        ep_delta_hist[d as usize] += 1;
+                        unsafe { *ep_delta_hist.get_unchecked_mut(d as usize) += 1; }
                     }
                     prev_ep = cur_ep;
 
-                    let mut cur_sel = block_sel_idx[row + bx];
+                    let mut cur_sel = unsafe { *block_sel_idx.get_unchecked(row + bx) };
+                    // Ultra-fast RLE check: skip MTF lookup completely when repeating values[0]!
+                    if cur_sel == mtf.values[0] {
+                        sel_rle += 1;
+                        continue;
+                    }
                     let mut h_idx = mtf.find(cur_sel);
                     if h_idx.is_none() {
                         let ep_inten = unsafe { endpoints.get_unchecked(cur_ep as usize) }.inten;
@@ -465,16 +512,16 @@ pub fn encode_basislz_inplace(
                     // In-place write invariant: sel_w <= row + bx always!
                     if sel_rle > 0 && h_idx != Some(0) {
                         if sel_rle >= SELECTOR_HISTORY_BUF_RLE_COUNT_THRESH {
-                            sel_hist[hist_rle_sym] += 1;
+                            unsafe { *sel_hist.get_unchecked_mut(hist_rle_sym) += 1; }
                             let rs = (sel_rle - SELECTOR_HISTORY_BUF_RLE_COUNT_THRESH) as usize;
                             sel_rle_hist[rs.min(SELECTOR_HISTORY_BUF_RLE_COUNT_TOTAL - 1)] += 1;
-                            block_sel_idx[sel_w] = hist_rle_sym as u16;
+                            unsafe { *block_sel_idx.get_unchecked_mut(sel_w) = hist_rle_sym as u16; }
                             sel_w += 1;
                             rle_counts.push(sel_rle);
                         } else {
-                            sel_hist[hist_first] += sel_rle;
+                            unsafe { *sel_hist.get_unchecked_mut(hist_first) += sel_rle; }
                             for _ in 0..sel_rle {
-                                block_sel_idx[sel_w] = hist_first as u16;
+                                unsafe { *block_sel_idx.get_unchecked_mut(sel_w) = hist_first as u16; }
                                 sel_w += 1;
                             }
                         }
@@ -484,14 +531,18 @@ pub fn encode_basislz_inplace(
                         Some(0) => { sel_rle += 1; }
                         Some(idx) => {
                             let sym = hist_first + idx;
-                            sel_hist[sym] += 1;
-                            block_sel_idx[sel_w] = sym as u16;
+                            unsafe {
+                                *sel_hist.get_unchecked_mut(sym) += 1;
+                                *block_sel_idx.get_unchecked_mut(sel_w) = sym as u16;
+                            }
                             sel_w += 1;
                             mtf.use_idx(idx);
                         }
                         None => {
-                            sel_hist[cur_sel as usize] += 1;
-                            block_sel_idx[sel_w] = cur_sel;
+                            unsafe {
+                                *sel_hist.get_unchecked_mut(cur_sel as usize) += 1;
+                                *block_sel_idx.get_unchecked_mut(sel_w) = cur_sel;
+                            }
                             sel_w += 1;
                             mtf.add(cur_sel);
                         }
@@ -502,11 +553,12 @@ pub fn encode_basislz_inplace(
         if ep_pred_rep > 0 {
             if ep_pred_rep > ENDPOINT_PRED_MIN_REPEAT_COUNT {
                 ep_pred_hist[ENDPOINT_PRED_REPEAT_LAST_SYMBOL as usize] += 1;
-                all_mb_syms.push((ENDPOINT_PRED_REPEAT_LAST_SYMBOL as u16, ep_pred_rep));
+                all_mb_syms.push(ENDPOINT_PRED_REPEAT_LAST_SYMBOL as u16);
+                all_mb_reps.push(ep_pred_rep);
             } else {
                 ep_pred_hist[prev_ep_pred as usize] += ep_pred_rep;
                 for _ in 0..ep_pred_rep {
-                    all_mb_syms.push((prev_ep_pred as u16, 0));
+                    all_mb_syms.push(prev_ep_pred as u16);
                 }
             }
         }
@@ -532,6 +584,7 @@ pub fn encode_basislz_inplace(
             rle_start,
             mb_start,
             mb_end: all_mb_syms.len(),
+            mb_rep_start,
         });
     }
 
@@ -565,6 +618,7 @@ pub fn encode_basislz_inplace(
 
         let mut bw = BitWriter::with_capacity((nx * ny * 3) / 2 + 64);
         let mut mb_pos = 0usize;
+        let mut mb_rep_pos = meta.mb_rep_start;
         let mut mb_rep = 0u32;
         let mut mb_last_val = 0u8;
         let mut prev_ep: i32 = 0;
@@ -575,6 +629,8 @@ pub fn encode_basislz_inplace(
 
         for by0 in (0..ny).step_by(2) {
             let rows_in_band = (ny - by0).min(2);
+            // Guarantee space for worst-case 2 rows (max ~10 bytes/block) -> zero capacity checks inside inner loops!
+            bw.ensure(nx * rows_in_band * 10 + 64);
             // Row by0 (even): emit mb_sym right before even bx, save into band_mb[bx >> 1]
             let row0 = base + by0 * nx;
             for bx in 0..nx {
@@ -584,10 +640,12 @@ pub fn encode_basislz_inplace(
                         mb_rep -= 1;
                         mb_last_val
                     } else {
-                        let (sym, cnt) = mb_syms[mb_pos];
+                        let sym = unsafe { *mb_syms.get_unchecked(mb_pos) };
                         mb_pos += 1;
-                        bw.put_code(sym as usize, &ep_pred_model);
+                        bw.put_code_unchecked(sym as usize, &ep_pred_model);
                         if sym == ENDPOINT_PRED_REPEAT_LAST_SYMBOL as u16 {
+                            let cnt = unsafe { *all_mb_reps.get_unchecked(mb_rep_pos) };
+                            mb_rep_pos += 1;
                             bw.put_vlc(cnt - ENDPOINT_PRED_MIN_REPEAT_COUNT, ENDPOINT_PRED_COUNT_VLC_BITS);
                             mb_rep = cnt - 1;
                             mb_last_val
@@ -596,10 +654,10 @@ pub fn encode_basislz_inplace(
                             mb_last_val
                         }
                     };
-                    band_mb[mbx] = v;
+                    unsafe { *band_mb.get_unchecked_mut(mbx) = v; }
                     v
                 } else {
-                    band_mb[mbx]
+                    unsafe { *band_mb.get_unchecked(mbx) }
                 };
 
                 let cur_ep = unsafe { *block_ep_idx.get_unchecked(row0 + bx) } as i32;
@@ -607,23 +665,23 @@ pub fn encode_basislz_inplace(
                 if pred == NO_ENDPOINT_PRED_INDEX {
                     let mut d = cur_ep - prev_ep;
                     if d < 0 { d += n_ep as i32; }
-                    bw.put_code(d as usize, &ep_delta_model);
+                    bw.put_code_unchecked(d as usize, &ep_delta_model);
                 }
                 prev_ep = cur_ep;
 
                 if sel_rle_rem == 0 {
                     let sym = unsafe { *block_sel_idx.get_unchecked(sel_pos) } as usize;
                     sel_pos += 1;
-                    bw.put_code(sym, &sel_model);
+                    bw.put_code_unchecked(sym, &sel_model);
                     if sym == hist_rle_sym {
-                        sel_rle_rem = rle_counts[rle_pos];
+                        sel_rle_rem = unsafe { *rle_counts.get_unchecked(rle_pos) };
                         rle_pos += 1;
                         let rs = (sel_rle_rem - SELECTOR_HISTORY_BUF_RLE_COUNT_THRESH) as usize;
                         if rs >= SELECTOR_HISTORY_BUF_RLE_COUNT_TOTAL - 1 {
-                            bw.put_code(SELECTOR_HISTORY_BUF_RLE_COUNT_TOTAL - 1, &sel_rle_model);
+                            bw.put_code_unchecked(SELECTOR_HISTORY_BUF_RLE_COUNT_TOTAL - 1, &sel_rle_model);
                             bw.put_vlc(rs as u32, 7);
                         } else {
-                            bw.put_code(rs, &sel_rle_model);
+                            bw.put_code_unchecked(rs, &sel_rle_model);
                         }
                     }
                 }
@@ -640,23 +698,23 @@ pub fn encode_basislz_inplace(
                     if pred == NO_ENDPOINT_PRED_INDEX {
                         let mut d = cur_ep - prev_ep;
                         if d < 0 { d += n_ep as i32; }
-                        bw.put_code(d as usize, &ep_delta_model);
+                        bw.put_code_unchecked(d as usize, &ep_delta_model);
                     }
                     prev_ep = cur_ep;
 
                     if sel_rle_rem == 0 {
                         let sym = unsafe { *block_sel_idx.get_unchecked(sel_pos) } as usize;
                         sel_pos += 1;
-                        bw.put_code(sym, &sel_model);
+                        bw.put_code_unchecked(sym, &sel_model);
                         if sym == hist_rle_sym {
-                            sel_rle_rem = rle_counts[rle_pos];
+                            sel_rle_rem = unsafe { *rle_counts.get_unchecked(rle_pos) };
                             rle_pos += 1;
                             let rs = (sel_rle_rem - SELECTOR_HISTORY_BUF_RLE_COUNT_THRESH) as usize;
                             if rs >= SELECTOR_HISTORY_BUF_RLE_COUNT_TOTAL - 1 {
-                                bw.put_code(SELECTOR_HISTORY_BUF_RLE_COUNT_TOTAL - 1, &sel_rle_model);
+                                bw.put_code_unchecked(SELECTOR_HISTORY_BUF_RLE_COUNT_TOTAL - 1, &sel_rle_model);
                                 bw.put_vlc(rs as u32, 7);
                             } else {
-                                bw.put_code(rs, &sel_rle_model);
+                                bw.put_code_unchecked(rs, &sel_rle_model);
                             }
                         }
                     }

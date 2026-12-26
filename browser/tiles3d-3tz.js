@@ -165,26 +165,61 @@ export function normalize3tzPath(inputPath) {
 }
 
 // ---------------------------------------------------------------------------
-// CRC-32 (IEEE 802.3)
+// CRC-32 (IEEE 802.3) — Slicing-by-8 (8 bytes/iter, 8 KB L1-resident LUT)
 // ---------------------------------------------------------------------------
 
-const CRC32_TABLE = (() => {
-    const table = new Uint32Array(256);
+const CRC32_TABLES = (() => {
+    const tables = new Array(8);
+    const t0 = new Uint32Array(256);
     for (let i = 0; i < 256; i++) {
         let c = i;
         for (let k = 0; k < 8; k++) {
             c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
         }
-        table[i] = c >>> 0;
+        t0[i] = c >>> 0;
     }
-    return table;
+    tables[0] = t0;
+    for (let t = 1; t < 8; t++) {
+        const prev = tables[t - 1];
+        const curr = new Uint32Array(256);
+        for (let i = 0; i < 256; i++) {
+            curr[i] = ((prev[i] >>> 8) ^ t0[prev[i] & 0xff]) >>> 0;
+        }
+        tables[t] = curr;
+    }
+    return tables;
 })();
 
 export function crc32(input) {
-    const bytes = toUint8Array(input);
+    const b = toUint8Array(input);
+    const len = b.length;
+    const t0 = CRC32_TABLES[0];
+    const t1 = CRC32_TABLES[1];
+    const t2 = CRC32_TABLES[2];
+    const t3 = CRC32_TABLES[3];
+    const t4 = CRC32_TABLES[4];
+    const t5 = CRC32_TABLES[5];
+    const t6 = CRC32_TABLES[6];
+    const t7 = CRC32_TABLES[7];
     let c = 0xffffffff;
-    for (let i = 0; i < bytes.length; i++) {
-        c = CRC32_TABLE[(c ^ bytes[i]) & 0xff] ^ (c >>> 8);
+    let i = 0;
+    const limit8 = len - 7;
+    while (i < limit8) {
+        const lo = (b[i] | (b[i + 1] << 8) | (b[i + 2] << 16) | (b[i + 3] << 24)) ^ c;
+        const hi = b[i + 4] | (b[i + 5] << 8) | (b[i + 6] << 16) | (b[i + 7] << 24);
+        c = t7[lo & 0xff] ^
+            t6[(lo >>> 8) & 0xff] ^
+            t5[(lo >>> 16) & 0xff] ^
+            t4[lo >>> 24] ^
+            t3[hi & 0xff] ^
+            t2[(hi >>> 8) & 0xff] ^
+            t1[(hi >>> 16) & 0xff] ^
+            t0[hi >>> 24];
+        i += 8;
+    }
+    while (i < len) {
+        c = t0[(c ^ b[i]) & 0xff] ^ (c >>> 8);
+        i++;
     }
     return (c ^ 0xffffffff) >>> 0;
 }
@@ -401,7 +436,9 @@ export function build3tzArchiveChunks(entries, options = {}) {
     const {
         requireTilesetJson = true,
         forceZip64 = false,
+        crc32Fn = null,
     } = options;
+    const computeCrc32 = typeof crc32Fn === 'function' ? crc32Fn : crc32;
 
     if (!Array.isArray(entries)) {
         throw new TypeError('build3tzArchiveChunks: entries must be an array');
@@ -437,7 +474,7 @@ export function build3tzArchiveChunks(entries, options = {}) {
     for (const item of ordered) {
         const nameBytes = TEXT_ENCODER.encode(item.path);
         const sizeBig = BigInt(item.data.byteLength);
-        const crc = crc32(item.data);
+        const crc = computeCrc32(item.data);
         const entryNeedZip64 = forceZip64 || sizeBig > BigInt(UINT32_MAX);
         const lfh = writeLocalFileHeader(nameBytes, sizeBig, crc, entryNeedZip64);
         chunks.push(lfh, item.data);
@@ -450,7 +487,7 @@ export function build3tzArchiveChunks(entries, options = {}) {
     const indexBytes = build3tzIndexBuffer(indexRecords);
     const indexNameBytes = TEXT_ENCODER.encode(INDEX_FILENAME);
     const indexSizeBig = BigInt(indexBytes.byteLength);
-    const indexCrc = crc32(indexBytes);
+    const indexCrc = computeCrc32(indexBytes);
     const indexNeedZip64 = forceZip64 || indexSizeBig > BigInt(UINT32_MAX);
     const indexLfh = writeLocalFileHeader(indexNameBytes, indexSizeBig, indexCrc, indexNeedZip64);
     chunks.push(indexLfh, indexBytes);
@@ -1307,9 +1344,65 @@ function quickselect(order, keys, left, right, k) {
     }
 }
 
-function buildSpatialBvh(scene, { maxLeafTriangles, maxDepth, minSplitTriangles, branchFactor = 4 }) {
+// 30-bit 3D Morton code (Z-order space-filling curve) helpers for O(N) LBVH partitioning.
+function expandBits10(v) {
+    let x = v & 0x3ff;
+    x = (x | (x << 16)) & 0x030000ff;
+    x = (x | (x << 8)) & 0x0300f00f;
+    x = (x | (x << 4)) & 0x030c30c3;
+    x = (x | (x << 2)) & 0x09249249;
+    return x >>> 0;
+}
+
+// 3-pass 10-bit LSD radix sort (strictly O(N), branchless, zero recursion).
+function radixSortMorton30(order, codes, count) {
+    let src = order;
+    let dst = new Uint32Array(count);
+    const hist = new Uint32Array(1024);
+
+    for (let shift = 0; shift < 30; shift += 10) {
+        hist.fill(0);
+        for (let i = 0; i < count; i++) {
+            hist[(codes[src[i]] >>> shift) & 0x3ff]++;
+        }
+        let sum = 0;
+        for (let b = 0; b < 1024; b++) {
+            const c = hist[b];
+            hist[b] = sum;
+            sum += c;
+        }
+        for (let i = 0; i < count; i++) {
+            const idx = src[i];
+            const bucket = (codes[idx] >>> shift) & 0x3ff;
+            dst[hist[bucket]++] = idx;
+        }
+        const tmp = src;
+        src = dst;
+        dst = tmp;
+    }
+    // 3 passes (odd): `src` holds the sorted result in the newly allocated buffer.
+    return src;
+}
+
+// Karras LBVH binary split: finds the exact highest differing Morton bit boundary inside [start, end).
+function findMortonSplit(order, codes, start, end) {
+    const first = codes[order[start]];
+    const last = codes[order[end - 1]];
+    if (first === last) return (start + end) >>> 1;
+    const commonPrefix = Math.clz32(first ^ last);
+    let lo = start;
+    let hi = end - 1;
+    while (hi - lo > 1) {
+        const mid = (lo + hi) >>> 1;
+        if (Math.clz32(first ^ codes[order[mid]]) > commonPrefix) lo = mid;
+        else hi = mid;
+    }
+    return hi;
+}
+
+function buildSpatialBvh(scene, { maxLeafTriangles, maxDepth, minSplitTriangles, branchFactor = 4, partitioner = 'quickselect' }) {
     const totalTris = scene.totalTris;
-    const triOrder = new Uint32Array(totalTris);
+    let triOrder = new Uint32Array(totalTris);
     const triPrim = scene.prims.length <= 65535
         ? new Uint16Array(totalTris)
         : new Uint32Array(totalTris);
@@ -1318,6 +1411,9 @@ function buildSpatialBvh(scene, { maxLeafTriangles, maxDepth, minSplitTriangles,
     const cy = new Float32Array(totalTris);
     const cz = new Float32Array(totalTris);
 
+    let gMinX = Infinity, gMinY = Infinity, gMinZ = Infinity;
+    let gMaxX = -Infinity, gMaxY = -Infinity, gMaxZ = -Infinity;
+    const trackGlobalBounds = partitioner === 'morton';
     let t = 0;
     for (const p of scene.prims) {
         const pos = p.positions;
@@ -1328,18 +1424,126 @@ function buildSpatialBvh(scene, { maxLeafTriangles, maxDepth, minSplitTriangles,
             const i0 = idx[o] * 3;
             const i1 = idx[o + 1] * 3;
             const i2 = idx[o + 2] * 3;
+            const mx = (pos[i0] + pos[i1] + pos[i2]) * (1 / 3);
+            const my = (pos[i0 + 1] + pos[i1 + 1] + pos[i2 + 1]) * (1 / 3);
+            const mz = (pos[i0 + 2] + pos[i1 + 2] + pos[i2 + 2]) * (1 / 3);
             triOrder[t] = t;
             triPrim[t] = pIdx;
             triLocal[t] = lt;
-            cx[t] = (pos[i0] + pos[i1] + pos[i2]) * (1 / 3);
-            cy[t] = (pos[i0 + 1] + pos[i1 + 1] + pos[i2 + 1]) * (1 / 3);
-            cz[t] = (pos[i0 + 2] + pos[i1 + 2] + pos[i2 + 2]) * (1 / 3);
+            cx[t] = mx;
+            cy[t] = my;
+            cz[t] = mz;
+            if (trackGlobalBounds) {
+                if (mx < gMinX) gMinX = mx;
+                if (my < gMinY) gMinY = my;
+                if (mz < gMinZ) gMinZ = mz;
+                if (mx > gMaxX) gMaxX = mx;
+                if (my > gMaxY) gMaxY = my;
+                if (mz > gMaxZ) gMaxZ = mz;
+            }
             t++;
         }
     }
 
-    const axes = [cx, cy, cz];
     const targetBranch = Math.max(2, Math.min(8, Math.round(branchFactor || 2)));
+
+    if (partitioner === 'morton') {
+        const spanX = gMaxX - gMinX;
+        const spanY = gMaxY - gMinY;
+        const spanZ = gMaxZ - gMinZ;
+        let codes = null;
+        if (Math.max(spanX, spanY, spanZ) > 1e-12 && totalTris > maxLeafTriangles) {
+            const sx = spanX > 1e-12 ? 1023 / spanX : 0;
+            const sy = spanY > 1e-12 ? 1023 / spanY : 0;
+            const sz = spanZ > 1e-12 ? 1023 / spanZ : 0;
+            codes = new Uint32Array(totalTris);
+            for (let i = 0; i < totalTris; i++) {
+                const ix = Math.min(1023, Math.max(0, ((cx[i] - gMinX) * sx) | 0));
+                const iy = Math.min(1023, Math.max(0, ((cy[i] - gMinY) * sy) | 0));
+                const iz = Math.min(1023, Math.max(0, ((cz[i] - gMinZ) * sz) | 0));
+                codes[i] = expandBits10(ix) | (expandBits10(iy) << 1) | (expandBits10(iz) << 2);
+            }
+            triOrder = radixSortMorton30(triOrder, codes, totalTris);
+        }
+
+        // Karras bit-boundary k-way split: avoids Z-order discontinuities AND coalesces tiny siblings
+        // so boxes stay super tight while leaves stay balanced and <= maxLeafTriangles.
+        const partitionMortonKWay = (start, end, k) => {
+            const ranges = [{ start, end }];
+            while (ranges.length < k) {
+                let bestIdx = -1;
+                let bestCount = minSplitTriangles - 1;
+                for (let i = 0; i < ranges.length; i++) {
+                    const c = ranges[i].end - ranges[i].start;
+                    if (c > bestCount) {
+                        bestCount = c;
+                        bestIdx = i;
+                    }
+                }
+                if (bestIdx < 0) break;
+                const r = ranges[bestIdx];
+                const mid = codes ? findMortonSplit(triOrder, codes, r.start, r.end) : ((r.start + r.end) >>> 1);
+                if (mid <= r.start || mid >= r.end) break;
+                ranges.splice(bestIdx, 1, { start: r.start, end: mid }, { start: mid, end: r.end });
+            }
+            // Coalesce adjacent tiny ranges whose merged size still fits within maxLeafTriangles.
+            const minBalanced = Math.max(minSplitTriangles, Math.floor(maxLeafTriangles * 0.2));
+            for (let i = 0; i < ranges.length - 1; ) {
+                const a = ranges[i];
+                const b = ranges[i + 1];
+                const aCount = a.end - a.start;
+                const bCount = b.end - b.start;
+                if ((aCount < minBalanced || bCount < minBalanced) && aCount + bCount <= maxLeafTriangles) {
+                    ranges.splice(i, 2, { start: a.start, end: b.end });
+                    if (i > 0) i--;
+                } else {
+                    i++;
+                }
+            }
+            return ranges;
+        };
+
+        const splitMorton = (start, end, depth, name) => {
+            const count = end - start;
+            if (count <= maxLeafTriangles || depth >= maxDepth || count < minSplitTriangles) {
+                return { name, depth, isLeaf: true, start, end, triCount: count, children: [] };
+            }
+            const k = Math.min(targetBranch, Math.max(2, Math.ceil(count / maxLeafTriangles)));
+            const ranges = partitionMortonKWay(start, end, k);
+            if (ranges.length <= 1) {
+                return { name, depth, isLeaf: true, start, end, triCount: count, children: [] };
+            }
+            // Also collapse adjacent tiny child leaves inside the returned node.
+            const children = ranges.map((r, i) => splitMorton(r.start, r.end, depth + 1, `${name}_${i}`));
+            const merged = [];
+            for (let i = 0; i < children.length; i++) {
+                const ch = children[i];
+                const prev = merged.length > 0 ? merged[merged.length - 1] : null;
+                if (
+                    prev &&
+                    prev.isLeaf &&
+                    ch.isLeaf &&
+                    prev.triCount + ch.triCount <= maxLeafTriangles &&
+                    (prev.triCount < minSplitTriangles * 4 || ch.triCount < minSplitTriangles * 4)
+                ) {
+                    prev.end = ch.end;
+                    prev.triCount = prev.end - prev.start;
+                } else {
+                    merged.push(ch);
+                }
+            }
+            for (let i = 0; i < merged.length; i++) merged[i].name = `${name}_${i}`;
+            if (merged.length === 1) {
+                return { name, depth, isLeaf: merged[0].isLeaf, start, end, triCount: count, children: merged[0].children };
+            }
+            return { name, depth, isLeaf: false, start, end, triCount: count, children: merged };
+        };
+
+        const root = splitMorton(0, totalTris, 0, 'r');
+        return { root, triOrder, triPrim, triLocal };
+    }
+
+    const axes = [cx, cy, cz];
 
     // Partition [start, end) into up to `k` spatially compact sub-ranges by recursively
     // bisecting the largest sub-range along its own longest centroid axis (k-d median split).
@@ -1815,11 +2019,398 @@ function toDracoEncoderOptions(opts) {
     };
 }
 
+// Direct Draco -> single-pass GLB 2.0 writer.
+// Bypasses @gltf-transform Document allocation, io.writeBinary(), and rewriteGlbExternalImageUris()!
+function extractDracoBytes(encoderModule, dracoBuffer, byteLength) {
+    if (
+        encoderModule.HEAPU32 &&
+        encoderModule.HEAPU8 &&
+        typeof dracoBuffer.ptr === 'number' &&
+        dracoBuffer.ptr > 0
+    ) {
+        const base = dracoBuffer.ptr >>> 2;
+        const begin = encoderModule.HEAPU32[base];
+        const end = encoderModule.HEAPU32[base + 1];
+        if (
+            end - begin === byteLength &&
+            begin >= 0 &&
+            end <= encoderModule.HEAPU8.byteLength &&
+            encoderModule.HEAPU8[begin] === 0x44 &&     // 'D'
+            encoderModule.HEAPU8[begin + 1] === 0x52 && // 'R'
+            encoderModule.HEAPU8[begin + 2] === 0x41 && // 'A'
+            encoderModule.HEAPU8[begin + 3] === 0x43 && // 'C'
+            encoderModule.HEAPU8[begin + 4] === 0x4f    // 'O'
+        ) {
+            return encoderModule.HEAPU8.slice(begin, end);
+        }
+    }
+    const out = new Uint8Array(byteLength);
+    for (let i = 0; i < byteLength; i++) out[i] = dracoBuffer.GetValue(i) & 0xff;
+    return out;
+}
+
+function encodePrimitiveDirectDraco(s, encoderModule, dracoOpts) {
+    const numFaces = s.indices.length / 3;
+    const vertCount = s.positions.length / 3;
+    const builder = new encoderModule.MeshBuilder();
+    const mesh = new encoderModule.Mesh();
+    let encoder = null;
+    let dracoBuf = null;
+    try {
+        builder.AddFacesToMesh(mesh, numFaces, s.indices);
+        const attributes = {};
+        const quant = dracoOpts.quantizationBits;
+
+        const idPos = builder.AddFloatAttributeToMesh(mesh, encoderModule.POSITION, vertCount, 3, s.positions);
+        if (idPos === -1) throw new Error('Draco failed adding POSITION');
+        attributes.POSITION = idPos;
+
+        let idNrm = -1;
+        if (s.normals) {
+            idNrm = builder.AddFloatAttributeToMesh(mesh, encoderModule.NORMAL, vertCount, 3, s.normals);
+            if (idNrm !== -1) attributes.NORMAL = idNrm;
+        }
+        let idUv0 = -1;
+        if (s.uv0) {
+            idUv0 = builder.AddFloatAttributeToMesh(mesh, encoderModule.TEX_COORD, vertCount, 2, s.uv0);
+            if (idUv0 !== -1) attributes.TEXCOORD_0 = idUv0;
+        }
+        let idUv1 = -1;
+        if (s.uv1) {
+            idUv1 = builder.AddFloatAttributeToMesh(mesh, encoderModule.TEX_COORD, vertCount, 2, s.uv1);
+            if (idUv1 !== -1) attributes.TEXCOORD_1 = idUv1;
+        }
+        let idCol = -1;
+        if (s.colors) {
+            idCol = builder.AddFloatAttributeToMesh(mesh, encoderModule.COLOR, vertCount, s.colorSize, s.colors);
+            if (idCol !== -1) attributes.COLOR_0 = idCol;
+        }
+
+        encoder = new encoderModule.ExpertEncoder(mesh);
+        encoder.SetEncodingMethod(
+            dracoOpts.method === 1
+                ? encoderModule.MESH_EDGEBREAKER_ENCODING
+                : encoderModule.MESH_SEQUENTIAL_ENCODING
+        );
+        encoder.SetSpeedOptions(dracoOpts.encodeSpeed, dracoOpts.decodeSpeed);
+        encoder.SetAttributeQuantization(idPos, quant.POSITION);
+        if (idNrm !== -1) encoder.SetAttributeQuantization(idNrm, quant.NORMAL);
+        if (idUv0 !== -1) encoder.SetAttributeQuantization(idUv0, quant.TEX_COORD);
+        if (idUv1 !== -1) encoder.SetAttributeQuantization(idUv1, quant.TEX_COORD);
+        if (idCol !== -1) encoder.SetAttributeQuantization(idCol, quant.COLOR);
+
+        dracoBuf = new encoderModule.DracoInt8Array();
+        const byteLength = encoder.EncodeToDracoBuffer(true, dracoBuf);
+        if (byteLength <= 0) throw new Error('Draco EncodeToDracoBuffer failed');
+        const data = extractDracoBytes(encoderModule, dracoBuf, byteLength);
+        const numVertices = encoder.GetNumberOfEncodedPoints();
+        const numIndices = encoder.GetNumberOfEncodedFaces() * 3;
+        return { data, numVertices, numIndices, attributes };
+    } finally {
+        if (dracoBuf) encoderModule.destroy(dracoBuf);
+        if (encoder) encoderModule.destroy(encoder);
+        encoderModule.destroy(mesh);
+        encoderModule.destroy(builder);
+    }
+}
+
+function computeVec3MinMax(pos) {
+    let minX = Infinity, minY = Infinity, minZ = Infinity;
+    let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+    for (let i = 0; i < pos.length; i += 3) {
+        const x = pos[i], y = pos[i + 1], z = pos[i + 2];
+        if (x < minX) minX = x;
+        if (y < minY) minY = y;
+        if (z < minZ) minZ = z;
+        if (x > maxX) maxX = x;
+        if (y > maxY) maxY = y;
+        if (z > maxZ) maxZ = z;
+    }
+    return { min: [minX, minY, minZ], max: [maxX, maxY, maxZ] };
+}
+
+export function encodeTileGlbDirectDraco(primSlices, scene, dracoEncoder, options = {}) {
+    const {
+        textureMode = 'external',
+        dracoOptions = DEFAULT_DRACO_OPTIONS,
+    } = options;
+    const encOpts = toDracoEncoderOptions(dracoOptions);
+
+    const binParts = [];
+    let binCursor = 0;
+    const appendBin = (bytes) => {
+        const pad = (4 - (binCursor & 3)) & 3;
+        if (pad > 0) {
+            binParts.push(new Uint8Array(pad));
+            binCursor += pad;
+        }
+        const byteOffset = binCursor;
+        binParts.push(bytes);
+        binCursor += bytes.byteLength;
+        return { byteOffset, byteLength: bytes.byteLength };
+    };
+
+    const bufferViews = [];
+    const accessors = [];
+    const images = [];
+    const samplers = [];
+    const textures = [];
+    const materials = [];
+    const primitives = [];
+
+    const texMap = new Map();
+    const matMap = new Map();
+    const samplerMap = new Map();
+    const usedTexIds = new Set();
+    let hasKtx2 = false;
+    let hasUnlit = false;
+    const tileBounds = createEmptyBounds();
+
+    const getSamplerIdx = (info) => {
+        const wrapS = info?.wrapS || 10497;
+        const wrapT = info?.wrapT || 10497;
+        const magFilter = info?.magFilter || 0;
+        const minFilter = info?.minFilter || 0;
+        const key = `${wrapS}:${wrapT}:${magFilter}:${minFilter}`;
+        let idx = samplerMap.get(key);
+        if (idx === undefined) {
+            idx = samplers.length;
+            const s = { wrapS, wrapT };
+            if (magFilter) s.magFilter = magFilter;
+            if (minFilter) s.minFilter = minFilter;
+            samplers.push(s);
+            samplerMap.set(key, idx);
+        }
+        return idx;
+    };
+
+    const getTexInfoJson = (slot) => {
+        if (!slot) return null;
+        const srcTex = scene.textures[slot.texId];
+        if (!srcTex) return null;
+        usedTexIds.add(slot.texId);
+        if (srcTex.isKtx2) hasKtx2 = true;
+        const sIdx = getSamplerIdx(slot.info);
+        const key = `${slot.texId}:${sIdx}`;
+        let tIdx = texMap.get(key);
+        if (tIdx === undefined) {
+            let imgIdx = -1;
+            const existingKey = `img:${slot.texId}`;
+            if (texMap.has(existingKey)) {
+                imgIdx = texMap.get(existingKey);
+            } else {
+                imgIdx = images.length;
+                if (textureMode === 'external') {
+                    images.push({ name: srcTex.name, uri: srcTex.uri, mimeType: srcTex.mimeType });
+                } else {
+                    const bv = appendBin(srcTex.bytes);
+                    const bvIdx = bufferViews.length;
+                    bufferViews.push({ buffer: 0, byteOffset: bv.byteOffset, byteLength: bv.byteLength });
+                    images.push({ name: srcTex.name, mimeType: srcTex.mimeType, bufferView: bvIdx });
+                }
+                texMap.set(existingKey, imgIdx);
+            }
+            tIdx = textures.length;
+            const texObj = { sampler: sIdx };
+            if (srcTex.isKtx2) {
+                texObj.extensions = { KHR_texture_basisu: { source: imgIdx } };
+            } else {
+                texObj.source = imgIdx;
+            }
+            textures.push(texObj);
+            texMap.set(key, tIdx);
+        }
+        const out = { index: tIdx };
+        if (slot.info?.texCoord) out.texCoord = slot.info.texCoord;
+        return out;
+    };
+
+    const getMatIdx = (matId) => {
+        if (matId < 0) return -1;
+        let idx = matMap.get(matId);
+        if (idx !== undefined) return idx;
+        const sm = scene.materials[matId];
+        if (!sm) return -1;
+        const pbr = {};
+        const bcf = sm.baseColorFactor;
+        if (bcf && (bcf[0] !== 1 || bcf[1] !== 1 || bcf[2] !== 1 || bcf[3] !== 1)) {
+            pbr.baseColorFactor = Array.from(bcf);
+        }
+        if (sm.metallicFactor !== 1) pbr.metallicFactor = sm.metallicFactor;
+        if (sm.roughnessFactor !== 1) pbr.roughnessFactor = sm.roughnessFactor;
+        const bct = getTexInfoJson(sm.baseColorTexture);
+        if (bct) pbr.baseColorTexture = bct;
+        const mrt = getTexInfoJson(sm.metallicRoughnessTexture);
+        if (mrt) pbr.metallicRoughnessTexture = mrt;
+
+        const mat = { name: sm.name, pbrMetallicRoughness: pbr };
+        if (sm.doubleSided) mat.doubleSided = true;
+        if (sm.alphaMode && sm.alphaMode !== 'OPAQUE') {
+            mat.alphaMode = sm.alphaMode;
+            if (sm.alphaMode === 'MASK') mat.alphaCutoff = sm.alphaCutoff;
+        }
+        const ef = sm.emissiveFactor;
+        if (ef && (ef[0] !== 0 || ef[1] !== 0 || ef[2] !== 0)) {
+            mat.emissiveFactor = Array.from(ef);
+        }
+        const nt = getTexInfoJson(sm.normalTexture);
+        if (nt) {
+            if (sm.normalScale !== 1) nt.scale = sm.normalScale;
+            mat.normalTexture = nt;
+        }
+        const ot = getTexInfoJson(sm.occlusionTexture);
+        if (ot) {
+            if (sm.occlusionStrength !== 1) ot.strength = sm.occlusionStrength;
+            mat.occlusionTexture = ot;
+        }
+        const et = getTexInfoJson(sm.emissiveTexture);
+        if (et) mat.emissiveTexture = et;
+        if (sm.unlit) {
+            hasUnlit = true;
+            mat.extensions = { KHR_materials_unlit: {} };
+        }
+        idx = materials.length;
+        materials.push(mat);
+        matMap.set(matId, idx);
+        return idx;
+    };
+
+    const tW0 = performance.now();
+    for (let i = 0; i < primSlices.length; i++) {
+        const s = primSlices[i];
+        const posMM = computeVec3MinMax(s.positions);
+        if (posMM.min[0] < tileBounds.min[0]) tileBounds.min[0] = posMM.min[0];
+        if (posMM.min[1] < tileBounds.min[1]) tileBounds.min[1] = posMM.min[1];
+        if (posMM.min[2] < tileBounds.min[2]) tileBounds.min[2] = posMM.min[2];
+        if (posMM.max[0] > tileBounds.max[0]) tileBounds.max[0] = posMM.max[0];
+        if (posMM.max[1] > tileBounds.max[1]) tileBounds.max[1] = posMM.max[1];
+        if (posMM.max[2] > tileBounds.max[2]) tileBounds.max[2] = posMM.max[2];
+
+        const encoded = encodePrimitiveDirectDraco(s, dracoEncoder, encOpts);
+        const bv = appendBin(encoded.data);
+        const bvIdx = bufferViews.length;
+        bufferViews.push({ buffer: 0, byteOffset: bv.byteOffset, byteLength: bv.byteLength });
+
+        const attrs = {};
+        const posAccIdx = accessors.length;
+        accessors.push({
+            componentType: 5126, // FLOAT
+            count: encoded.numVertices,
+            type: 'VEC3',
+            min: posMM.min,
+            max: posMM.max,
+        });
+        attrs.POSITION = posAccIdx;
+
+        if (encoded.attributes.NORMAL !== undefined) {
+            attrs.NORMAL = accessors.length;
+            accessors.push({ componentType: 5126, count: encoded.numVertices, type: 'VEC3' });
+        }
+        if (encoded.attributes.TEXCOORD_0 !== undefined) {
+            attrs.TEXCOORD_0 = accessors.length;
+            accessors.push({ componentType: 5126, count: encoded.numVertices, type: 'VEC2' });
+        }
+        if (encoded.attributes.TEXCOORD_1 !== undefined) {
+            attrs.TEXCOORD_1 = accessors.length;
+            accessors.push({ componentType: 5126, count: encoded.numVertices, type: 'VEC2' });
+        }
+        if (encoded.attributes.COLOR_0 !== undefined) {
+            attrs.COLOR_0 = accessors.length;
+            accessors.push({
+                componentType: 5126,
+                count: encoded.numVertices,
+                type: s.colorSize === 4 ? 'VEC4' : 'VEC3',
+            });
+        }
+
+        const idxAccIdx = accessors.length;
+        accessors.push({
+            componentType: encoded.numVertices <= 65535 ? 5123 : 5125, // UNSIGNED_SHORT : UNSIGNED_INT
+            count: encoded.numIndices,
+            type: 'SCALAR',
+        });
+
+        const primObj = {
+            mode: 4,
+            attributes: attrs,
+            indices: idxAccIdx,
+            extensions: {
+                KHR_draco_mesh_compression: {
+                    bufferView: bvIdx,
+                    attributes: encoded.attributes,
+                },
+            },
+        };
+        const matIdx = getMatIdx(s.materialId);
+        if (matIdx >= 0) primObj.material = matIdx;
+        primitives.push(primObj);
+    }
+    const writeMs = performance.now() - tW0;
+
+    const tailPad = (4 - (binCursor & 3)) & 3;
+    if (tailPad > 0) {
+        binParts.push(new Uint8Array(tailPad));
+        binCursor += tailPad;
+    }
+
+    const extensionsUsed = ['KHR_draco_mesh_compression'];
+    const extensionsRequired = ['KHR_draco_mesh_compression'];
+    if (hasKtx2) {
+        extensionsUsed.push('KHR_texture_basisu');
+        extensionsRequired.push('KHR_texture_basisu');
+    }
+    if (hasUnlit) {
+        extensionsUsed.push('KHR_materials_unlit');
+    }
+
+    const json = {
+        asset: { version: '2.0', generator: 'below-optimiser/tiles3d-3tz' },
+        extensionsUsed,
+        extensionsRequired,
+        scene: 0,
+        scenes: [{ name: 'scene', nodes: [0] }],
+        nodes: [{ name: 'tile', mesh: 0 }],
+        meshes: [{ name: 'tile', primitives }],
+        accessors,
+        bufferViews,
+        buffers: [{ byteLength: binCursor }],
+    };
+    if (materials.length > 0) json.materials = materials;
+    if (textures.length > 0) json.textures = textures;
+    if (samplers.length > 0) json.samplers = samplers;
+    if (images.length > 0) json.images = images;
+
+    const rawJson = TEXT_ENCODER.encode(JSON.stringify(json));
+    const jsonPad = (4 - (rawJson.byteLength & 3)) & 3;
+    const paddedJsonLen = rawJson.byteLength + jsonPad;
+    const totalLen = 12 + 8 + paddedJsonLen + 8 + binCursor;
+    const out = new Uint8Array(totalLen);
+    const dv = new DataView(out.buffer);
+    dv.setUint32(0, 0x46546c67, true); // 'glTF'
+    dv.setUint32(4, 2, true);
+    dv.setUint32(8, totalLen, true);
+    dv.setUint32(12, paddedJsonLen, true);
+    dv.setUint32(16, 0x4e4f534a, true); // 'JSON'
+    out.set(rawJson, 20);
+    for (let i = 0; i < jsonPad; i++) out[20 + rawJson.byteLength + i] = 0x20;
+    const binOff = 20 + paddedJsonLen;
+    dv.setUint32(binOff, binCursor, true);
+    dv.setUint32(binOff + 4, 0x004e4942, true); // 'BIN\0'
+    let p = binOff + 8;
+    for (let i = 0; i < binParts.length; i++) {
+        out.set(binParts[i], p);
+        p += binParts[i].byteLength;
+    }
+
+    return { glb: out, usedTexIds, dracoMs: 0, writeMs, bounds: tileBounds };
+}
+
 export async function encodeTileGlb(primSlices, scene, deps, options) {
     const {
         Document,
         io,
         draco = null,
+        dracoEncoder = null,
         KHRDracoMeshCompression = null,
         KHRTextureBasisu = null,
         meshopt = null,
@@ -1831,6 +2422,10 @@ export async function encodeTileGlb(primSlices, scene, deps, options) {
         dracoOptions = DEFAULT_DRACO_OPTIONS,
         meshoptLevel = 'high',
     } = options;
+
+    if (codec === 'draco' && dracoOptions && dracoEncoder) {
+        return encodeTileGlbDirectDraco(primSlices, scene, dracoEncoder, { textureMode, dracoOptions });
+    }
 
     const tileDoc = new Document();
     const buf = tileDoc.createBuffer();
@@ -2020,14 +2615,15 @@ export async function processTileJob(job, sceneMeta, deps) {
         worldError = simp.worldError;
     }
 
-    const bounds = computeGeometryBounds(slices);
     const triCount = countSliceTriangles(slices);
-    const { glb, usedTexIds, dracoMs, writeMs } = await encodeTileGlb(slices, sceneMeta, deps, {
+    const encoded = await encodeTileGlb(slices, sceneMeta, deps, {
         textureMode,
         codec,
         dracoOptions,
         meshoptLevel,
     });
+    const bounds = encoded.bounds || computeGeometryBounds(slices);
+    const { glb, usedTexIds, dracoMs, writeMs } = encoded;
     const glbBuffer = glb.byteOffset === 0 && glb.byteLength === glb.buffer.byteLength
         ? glb.buffer
         : glb.slice().buffer;
@@ -2189,6 +2785,7 @@ export async function buildTileset3tz(document, deps, options = {}) {
         maxParentTriangles = maxLeafTriangles,
         maxDepth = 8,
         branchFactor = 4,
+        partitioner = 'quickselect',
         minSplitTriangles = 64,
         parentSimplifyRatio = 0.5,
         simplifyErrorLimit = 0.05,
@@ -2247,7 +2844,7 @@ export async function buildTileset3tz(document, deps, options = {}) {
 
     onProgress('Partitioning triangles spatially...', 0.15);
     const tPart0 = performance.now();
-    const bvh = buildSpatialBvh(scene, { maxLeafTriangles, maxDepth, minSplitTriangles, branchFactor });
+    const bvh = buildSpatialBvh(scene, { maxLeafTriangles, maxDepth, minSplitTriangles, branchFactor, partitioner });
     timings.partitionMs = Math.round(performance.now() - tPart0);
 
     // Flatten tree & wire parent links for DAG work-stealing scheduling.
