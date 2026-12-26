@@ -1,0 +1,8 @@
+[package]
+name = "below-3tz"
+version = "0.1.0"
+edition = "2021"
+description = "Zero-dependency pure-Rust 3D Tiles 1.1 (.3tz) tiler, LBVH, HLOD scheduler, and STORE ZIP archive reader/writer"
+
+[lib]
+crate-type = ["rlib"]

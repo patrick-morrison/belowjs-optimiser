@@ -118,6 +118,38 @@ test('index.html wires 3D Tiles 1.1 (.3tz) export with warm worker pool, KTX2 pa
     assert.match(html, /originalArrayBuffer = arrayBuffer;\s*lastBlobSize = arrayBuffer\.byteLength;\s*if \(optimiseSection\) \{\s*optimiseSection\.open = true;/);
     assert.doesNotMatch(html, /if \(!hasBaseModel\) \{\s*optimiseSection\.open = false;/);
 });
+test('shipped pure-Rust below.wasm artifact matches manifest and validates with zero imports', () => {
+    const manifest = JSON.parse(readFileSync(new URL('../browser/below-build.json', import.meta.url)));
+    for (const [file, sha] of Object.entries(manifest.sha256)) {
+        const bytes = readFileSync(new URL(`../browser/${file}`, import.meta.url));
+        assert.equal(createHash('sha256').update(bytes).digest('hex'), sha, file);
+        assert.equal(WebAssembly.validate(bytes), true, file);
+        const mod = new WebAssembly.Module(bytes);
+        assert.equal(WebAssembly.Module.imports(mod).length, 0, `${file} must have zero host imports`);
+    }
+});
+test('index.html and below-wasm-worker.js default to pure-Rust below.wasm with all 5 .3tz presets', () => {
+    const html = readFileSync(new URL('../index.html', import.meta.url), 'utf8');
+    const wasmWorker = readFileSync(new URL('../browser/below-wasm-worker.js', import.meta.url), 'utf8');
+    assert.match(html, /below-wasm-worker\.js\?v=below-wasm-20261226/);
+    assert.match(html, /function canUseBelowWasm\(\)/);
+    assert.match(html, /function run3tzExportBelowWasm\(/);
+    assert.match(html, /belowWasmTilePool/);
+    assert.match(html, /disposeBelowWasmTilePool\(\)/);
+    for (const preset of ['meshopt', 'balanced', 'compact', 'quantized', 'exact']) {
+        assert.match(html, new RegExp(`<option value="${preset}"`), `missing .3tz preset ${preset}`);
+    }
+    assert.match(wasmWorker, /\.\/below\.wasm\?v=below-wasm-20261226/);
+    assert.match(wasmWorker, /bw_scene_load/);
+    assert.match(wasmWorker, /bw_scene_simplify/);
+    assert.match(wasmWorker, /bw_scene_export_glb\(0\)/);
+    assert.match(wasmWorker, /bw_scene_free\(\)/);
+    assert.match(wasmWorker, /bw_tile_plan_3tz/);
+    assert.match(wasmWorker, /bw_tile_encode_job/);
+    assert.match(wasmWorker, /bw_tile_pack_3tz/);
+    assert.doesNotMatch(wasmWorker, /https?:\/\//);
+    assert.doesNotMatch(wasmWorker, /hyperktx|hk_alloc|hk_encode|hk_out/i);
+});
 test('detectImageMimeType and normalizeTextureMimeTypes fix mislabeled PNG/JPEG as image/ktx2', () => {
     const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]);
     const jpg = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0, 0, 0, 0, 0, 0, 0, 0]);

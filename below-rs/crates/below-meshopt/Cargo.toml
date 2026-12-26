@@ -1,0 +1,12 @@
+[package]
+name = "below-meshopt"
+version = "0.1.0"
+edition = "2021"
+description = "100% pure-Rust KHR_mesh_quantization and EXT_meshopt_compression encoder/decoder"
+
+[lib]
+name = "below_meshopt"
+path = "src/lib.rs"
+
+[dependencies]
+below-glb = { path = "../below-glb" }

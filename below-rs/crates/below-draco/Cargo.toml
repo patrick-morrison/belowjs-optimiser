@@ -1,0 +1,8 @@
+[package]
+name = "below-draco"
+version = "0.1.0"
+edition = "2021"
+description = "100% pure-Rust zero-dependency KHR_draco_mesh_compression encoder and decoder (bit-compatible with draco3dgltf 1.5.7)"
+license = "MIT"
+
+[dependencies]

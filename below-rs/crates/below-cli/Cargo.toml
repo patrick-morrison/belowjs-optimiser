@@ -1,0 +1,17 @@
+[package]
+name = "below-cli"
+version = "0.1.0"
+edition = "2021"
+description = "Unified zero-dependency pure-Rust CLI for Below Optimiser (pack, tile, untile, info)"
+
+[[bin]]
+name = "below"
+path = "src/main.rs"
+
+[dependencies]
+below-3tz = { path = "../below-3tz" }
+below-draco = { path = "../below-draco" }
+below-glb = { path = "../below-glb" }
+below-meshopt = { path = "../below-meshopt" }
+below-simplify = { path = "../below-simplify" }
+belowktx = { path = "../../../belowktx" }
