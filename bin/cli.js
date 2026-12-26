@@ -9,6 +9,7 @@ import { basename, dirname, resolve } from 'path';
 import { pack } from '../src/pack.js';
 import { unpack } from '../src/unpack.js';
 import { inspect } from '../src/inspect.js';
+import { tileTo3tz, untileFrom3tz } from '../src/tiles3d.js';
 
 const VERSION = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
 
@@ -249,6 +250,122 @@ const infoCommand = program
 infoCommand.addHelpText('after', `
 Example:
   belowjs-optimiser info model.glb
+`);
+
+const tileCommand = program
+  .command('tile')
+  .description('Tile a GLB into a 3D Tiles 1.1 .3tz archive (parallel HLOD + KTX2 + Draco)')
+  .argument('<input>', '.glb file to tile')
+  .option('-o, --output <path>', 'Output .3tz path (default: <name>.3tz)')
+  .option('--preset <name>', 'Draco preset: balanced (16/12/14), compact (14/10/14), exact (20-bit), sequential', 'balanced')
+  .option('--leaf-tris <count>', 'Target max triangles per leaf tile', '200000')
+  .option('--branch <factor>', 'BVH branching factor (2..8)', '4')
+  .option('--textures <mode>', 'Texture storage: external (shared KTX2) or embedded', 'external')
+  .option('--no-ktx2', 'Do not encode non-KTX2 textures with BelowKTX')
+  .option('--quality <q>', 'BelowKTX quality (1..255)', '64')
+  .option('--workers <n>', 'Worker thread count (default: auto)')
+  .action(async (input, options) => {
+    console.log(chalk.bold(`\nbelowjs-optimiser v${VERSION}\n`));
+    const inputPath = resolve(input);
+    if (!existsSync(inputPath)) {
+      console.log(chalk.red(`Error: File not found: ${input}`));
+      process.exit(1);
+    }
+    const baseName = basename(inputPath, '.glb');
+    const outputPath = options.output ? resolve(options.output) : resolve(dirname(inputPath), `${baseName}.3tz`);
+    const spinner = ora({ spinner: 'dots' });
+    try {
+      spinner.start('Tiling model...');
+      const res = await tileTo3tz(inputPath, {
+        output: outputPath,
+        preset: options.preset,
+        maxLeafTriangles: parseInt(options.leafTris, 10),
+        branchFactor: parseInt(options.branch, 10),
+        textureMode: options.textures,
+        encodeKtx2: options.ktx2,
+        ktx2Quality: parseInt(options.quality, 10),
+        ...(options.workers ? { concurrency: parseInt(options.workers, 10) } : {}),
+        onProgress: (_phase, detail) => { spinner.text = detail; },
+      });
+      spinner.succeed(`${basename(outputPath)} (${formatBytes(res.outputSize)}, ${res.tileCount} tiles, depth ${res.maxDepth}) in ${(res.timings.totalMs / 1000).toFixed(2)}s`);
+      console.log(chalk.dim(`  Tris: ${formatNumber(res.initialTriangles)} | KTX2: ${res.ktx2Encoded} encoded, ${res.ktx2Passthrough} reused | Textures: ${formatBytes(res.textureBytes)} | Tiles: ${formatBytes(res.tileBytes)}`));
+      console.log(chalk.dim(`  Timings: read=${res.timings.readMs}ms ktx2=${res.timings.ktx2Ms}ms build=${res.timings.buildMs}ms write=${res.timings.writeMs}ms`));
+    } catch (err) {
+      spinner.fail(err.message);
+      if (process.env.DEBUG) console.error(err);
+      process.exit(1);
+    }
+    console.log('');
+  });
+
+tileCommand.addHelpText('after', `
+Examples:
+  belowjs-optimiser tile model.glb
+  belowjs-optimiser tile CUR01_UE_20million.glb --preset compact -o cur01.3tz
+`);
+
+const untileCommand = program
+  .command('untile')
+  .description('Merge a 3D Tiles 1.1 .3tz archive or tileset.json folder back into a single GLB')
+  .argument('<input>', '.3tz archive, tileset.json, or tileset directory')
+  .option('-o, --output <path>', 'Output .glb path (default: <name>-merged.glb)')
+  .option('--depth <n>', 'Stop descending at tree depth n (default: leaves)')
+  .option('--max-error <n>', 'Stop descending when geometricError <= n')
+  .option('--weld', 'Weld identical vertices across tile seams')
+  .option('--weld-tolerance <meters>', 'Quantized spatial-hash seam weld tolerance in meters (preserves UV/normal splits)')
+  .option('--polygon <count>', 'Simplify merged mesh to target polygon count')
+  .option('--draco', 'Compress output GLB with Draco')
+  .option('--preset <name>', 'Draco preset when --draco is set: exact, balanced, compact, sequential', 'exact')
+  .option('--workers <n>', 'Worker thread count (default: auto)')
+  .action(async (input, options) => {
+    console.log(chalk.bold(`\nbelowjs-optimiser v${VERSION}\n`));
+    const inputPath = resolve(input);
+    if (!existsSync(inputPath)) {
+      console.log(chalk.red(`Error: File not found: ${input}`));
+      process.exit(1);
+    }
+    const weldTolerance = options.weldTolerance !== undefined ? parseFloat(options.weldTolerance) : 0;
+    if (options.weldTolerance !== undefined && (!Number.isFinite(weldTolerance) || weldTolerance < 0)) {
+      console.log(chalk.red(`Error: --weld-tolerance must be a non-negative number (received: ${options.weldTolerance})`));
+      process.exit(1);
+    }
+    const baseName = statSync(inputPath).isDirectory()
+      ? basename(inputPath)
+      : basename(inputPath).replace(/\.(3tz|json)$/i, '');
+    const outputPath = options.output ? resolve(options.output) : resolve(dirname(inputPath), `${baseName}-merged.glb`);
+    const spinner = ora({ spinner: 'dots' });
+    try {
+      spinner.start('Reading tileset...');
+      const res = await untileFrom3tz(inputPath, {
+        output: outputPath,
+        maxDepth: options.depth !== undefined ? parseInt(options.depth, 10) : Infinity,
+        maxError: options.maxError !== undefined ? parseFloat(options.maxError) : null,
+        weld: !!options.weld,
+        weldTolerance,
+        targetPolygons: options.polygon !== undefined ? parseInt(options.polygon, 10) : null,
+        useDraco: !!options.draco,
+        dracoPreset: options.preset,
+        ...(options.workers ? { concurrency: parseInt(options.workers, 10) } : {}),
+        onProgress: (_phase, detail) => { spinner.text = detail; },
+      });
+      spinner.succeed(`${basename(outputPath)} (${formatBytes(res.outputSize)}, ${formatNumber(res.polygonsAfter)} tris, ${res.tileCount} tiles, ${res.textureCount} tex) in ${(res.timings.totalMs / 1000).toFixed(2)}s`);
+      const weldInfo = res.weldedVertices || res.snappedSeamVertices
+        ? ` | welded=${formatNumber(res.weldedVertices)} snapped=${formatNumber(res.snappedSeamVertices)}`
+        : '';
+      console.log(chalk.dim(`  Timings: decode=${res.timings.decodeMs}ms merge=${res.timings.mergeMs}ms weld=${res.timings.weldMs}ms simp=${res.timings.simplifyMs}ms write=${res.timings.writeMs}ms${weldInfo}`));
+    } catch (err) {
+      spinner.fail(err.message);
+      if (process.env.DEBUG) console.error(err);
+      process.exit(1);
+    }
+    console.log('');
+  });
+
+untileCommand.addHelpText('after', `
+Examples:
+  belowjs-optimiser untile model.3tz
+  belowjs-optimiser untile cur01.3tz --depth 2 -o cur01-preview.glb
+  belowjs-optimiser untile cur01.3tz --polygon 1200000 --draco -o cur01-1.2m.glb
 `);
 
 program.parse();
