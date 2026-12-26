@@ -375,11 +375,34 @@ mod wasm_api {
     }
 
     /// Feed a horizontal strip of level-0 pixels starting at row `y0` (must be multiple of 4).
-    /// Fits all 4x4 blocks immediately AND downsamples 2x into `mip1`.
+    /// Accepts `src_channels` == 4 directly when `st.channels == 3` so JS/WebKit skips its slow
+    /// scalar RGBA->RGB repack loop and uses fast native `TypedArray.set()` memcpy!
+    #[no_mangle]
+    pub extern "C" fn bk_stream_strip_rgba(
+        ptr: *const u8,
+        len: usize,
+        y0: u32,
+        strip_h: u32,
+        effort: u32,
+    ) -> i32 {
+        stream_strip_impl(ptr, len, 4, y0, strip_h, effort)
+    }
+
     #[no_mangle]
     pub extern "C" fn bk_stream_strip(
         ptr: *const u8,
         len: usize,
+        y0: u32,
+        strip_h: u32,
+        effort: u32,
+    ) -> i32 {
+        stream_strip_impl(ptr, len, 0, y0, strip_h, effort)
+    }
+
+    fn stream_strip_impl(
+        ptr: *const u8,
+        len: usize,
+        src_channels_override: usize,
         y0: u32,
         strip_h: u32,
         effort: u32,
@@ -392,9 +415,10 @@ mod wasm_api {
                 return -1;
             };
             let w = st.width as usize;
-            let ch = st.channels;
+            let src_ch = if src_channels_override != 0 { src_channels_override } else { st.channels };
+            let mip_ch = st.channels;
             let sh = strip_h as usize;
-            if len != w * sh * ch || (y0 % 4) != 0 || ((strip_h % 4) != 0 && y0 + strip_h != st.height) {
+            if len != w * sh * src_ch || (y0 % 4) != 0 || ((strip_h % 4) != 0 && y0 + strip_h != st.height) {
                 LAST_ERR.with(|s| *s.borrow_mut() = "Invalid stream strip dimensions.".into());
                 return -1;
             }
@@ -402,7 +426,6 @@ mod wasm_api {
             let bx_n = st.slices[0].num_blocks_x;
             let by_n = ((sh + 3) / 4) as usize;
             let high_q = effort >= 1;
-            let mut block = [[0i32; 3]; 16];
             let has_mip1 = st.num_levels > 1;
             let dw = st.mip1_w as usize;
             let dy0 = (y0 / 2) as usize;
@@ -413,41 +436,79 @@ mod wasm_api {
                 let row_base = (by0 + lby) * bx_n;
                 let src_y = lby * 4;
                 let src_rows = (sh - src_y).min(4);
-                let band_src = &pixels[src_y * w * ch..(src_y + src_rows) * w * ch];
+                let band_src = &pixels[src_y * w * src_ch..(src_y + src_rows) * w * src_ch];
 
-                for bx in 0..bx_n {
-                    extract_block_rgb(band_src, w, src_rows, ch, bx, 0, false, &mut block);
-                    let (ep, sel) = fit_block(&block, st.is_srgb, high_q);
-                    st.block_eps[row_base + bx] = ep;
-                    st.block_sels[row_base + bx] = sel;
-                }
-                if st.has_alpha {
-                    let alpha_base = st.total_rgb + (by0 + lby) * bx_n;
+                #[cfg(target_feature = "simd128")]
+                {
                     for bx in 0..bx_n {
-                        extract_block_rgb(band_src, w, src_rows, ch, bx, 0, true, &mut block);
-                        let (ep, sel) = fit_block(&block, false, high_q);
-                        st.block_eps[alpha_base + bx] = ep;
-                        st.block_sels[alpha_base + bx] = sel;
+                        let (ep, sel) = etc1s::fit_block_from_slice_simd128(
+                            band_src, w, src_rows, src_ch, bx, 0, false, st.is_srgb, high_q,
+                        );
+                        st.block_eps[row_base + bx] = ep;
+                        st.block_sels[row_base + bx] = sel;
+                    }
+                    if st.has_alpha {
+                        let alpha_base = st.total_rgb + (by0 + lby) * bx_n;
+                        for bx in 0..bx_n {
+                            let (ep, sel) = etc1s::fit_block_from_slice_simd128(
+                                band_src, w, src_rows, src_ch, bx, 0, true, false, high_q,
+                            );
+                            st.block_eps[alpha_base + bx] = ep;
+                            st.block_sels[alpha_base + bx] = sel;
+                        }
+                    }
+                }
+                #[cfg(not(target_feature = "simd128"))]
+                {
+                    let mut block = [[0i32; 3]; 16];
+                    for bx in 0..bx_n {
+                        extract_block_rgb(band_src, w, src_rows, src_ch, bx, 0, false, &mut block);
+                        let (ep, sel) = fit_block(&block, st.is_srgb, high_q);
+                        st.block_eps[row_base + bx] = ep;
+                        st.block_sels[row_base + bx] = sel;
+                    }
+                    if st.has_alpha {
+                        let alpha_base = st.total_rgb + (by0 + lby) * bx_n;
+                        for bx in 0..bx_n {
+                            extract_block_rgb(band_src, w, src_rows, src_ch, bx, 0, true, &mut block);
+                            let (ep, sel) = fit_block(&block, false, high_q);
+                            st.block_eps[alpha_base + bx] = ep;
+                            st.block_sels[alpha_base + bx] = sel;
+                        }
                     }
                 }
                 if has_mip1 {
                     let dst_y = dy0 + lby * 2;
                     let dst_rows = (src_rows / 2).min(st.mip1_h as usize - dst_y);
                     if dst_rows > 0 {
-                        let dst_off = dst_y * dw * ch;
-                        let dst_len = dst_rows * dw * ch;
-                        mipmap::downsample_rows(
-                            band_src,
-                            w,
-                            src_rows,
-                            &mut st.mip1[dst_off..dst_off + dst_len],
-                            dw,
-                            dst_rows,
-                            ch,
-                            st.is_srgb,
-                            &st.s2l,
-                            &st.l2s,
-                        );
+                        let dst_off = dst_y * dw * mip_ch;
+                        let dst_len = dst_rows * dw * mip_ch;
+                        if src_ch == 4 && mip_ch == 3 {
+                            mipmap::downsample_rows_rgba_to_rgb(
+                                band_src,
+                                w,
+                                src_rows,
+                                &mut st.mip1[dst_off..dst_off + dst_len],
+                                dw,
+                                dst_rows,
+                                st.is_srgb,
+                                &st.s2l,
+                                &st.l2s,
+                            );
+                        } else {
+                            mipmap::downsample_rows(
+                                band_src,
+                                w,
+                                src_rows,
+                                &mut st.mip1[dst_off..dst_off + dst_len],
+                                dw,
+                                dst_rows,
+                                mip_ch,
+                                st.is_srgb,
+                                &st.s2l,
+                                &st.l2s,
+                            );
+                        }
                     }
                 }
             }
@@ -465,29 +526,58 @@ mod wasm_api {
         let high_q = effort >= 1;
         let mut cur_buf = if st.num_levels > 1 { Some(std::mem::take(&mut st.mip1)) } else { None };
         let (mut cw, mut ch_h) = (st.mip1_w, st.mip1_h);
-        let mut block = [[0i32; 3]; 16];
 
         for li in 1..st.num_levels {
             let pixels = cur_buf.as_deref().unwrap();
             let s = &st.slices[li];
-            for by in 0..s.num_blocks_y {
-                let row_base = s.first_block + by * s.num_blocks_x;
-                for bx in 0..s.num_blocks_x {
-                    extract_block_rgb(pixels, cw as usize, ch_h as usize, st.channels, bx, by, false, &mut block);
-                    let (ep, sel) = fit_block(&block, st.is_srgb, high_q);
-                    st.block_eps[row_base + bx] = ep;
-                    st.block_sels[row_base + bx] = sel;
-                }
-            }
-            if st.has_alpha {
-                let sa = &st.slices[st.num_levels + li];
-                for by in 0..sa.num_blocks_y {
-                    let row_base = sa.first_block + by * sa.num_blocks_x;
-                    for bx in 0..sa.num_blocks_x {
-                        extract_block_rgb(pixels, cw as usize, ch_h as usize, st.channels, bx, by, true, &mut block);
-                        let (ep, sel) = fit_block(&block, false, high_q);
+            #[cfg(target_feature = "simd128")]
+            {
+                for by in 0..s.num_blocks_y {
+                    let row_base = s.first_block + by * s.num_blocks_x;
+                    for bx in 0..s.num_blocks_x {
+                        let (ep, sel) = etc1s::fit_block_from_slice_simd128(
+                            pixels, cw as usize, ch_h as usize, st.channels, bx, by, false, st.is_srgb, high_q,
+                        );
                         st.block_eps[row_base + bx] = ep;
                         st.block_sels[row_base + bx] = sel;
+                    }
+                }
+                if st.has_alpha {
+                    let sa = &st.slices[st.num_levels + li];
+                    for by in 0..sa.num_blocks_y {
+                        let row_base = sa.first_block + by * sa.num_blocks_x;
+                        for bx in 0..sa.num_blocks_x {
+                            let (ep, sel) = etc1s::fit_block_from_slice_simd128(
+                                pixels, cw as usize, ch_h as usize, st.channels, bx, by, true, false, high_q,
+                            );
+                            st.block_eps[row_base + bx] = ep;
+                            st.block_sels[row_base + bx] = sel;
+                        }
+                    }
+                }
+            }
+            #[cfg(not(target_feature = "simd128"))]
+            {
+                let mut block = [[0i32; 3]; 16];
+                for by in 0..s.num_blocks_y {
+                    let row_base = s.first_block + by * s.num_blocks_x;
+                    for bx in 0..s.num_blocks_x {
+                        extract_block_rgb(pixels, cw as usize, ch_h as usize, st.channels, bx, by, false, &mut block);
+                        let (ep, sel) = fit_block(&block, st.is_srgb, high_q);
+                        st.block_eps[row_base + bx] = ep;
+                        st.block_sels[row_base + bx] = sel;
+                    }
+                }
+                if st.has_alpha {
+                    let sa = &st.slices[st.num_levels + li];
+                    for by in 0..sa.num_blocks_y {
+                        let row_base = sa.first_block + by * sa.num_blocks_x;
+                        for bx in 0..sa.num_blocks_x {
+                            extract_block_rgb(pixels, cw as usize, ch_h as usize, st.channels, bx, by, true, &mut block);
+                            let (ep, sel) = fit_block(&block, false, high_q);
+                            st.block_eps[row_base + bx] = ep;
+                            st.block_sels[row_base + bx] = sel;
+                        }
                     }
                 }
             }

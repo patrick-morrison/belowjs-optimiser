@@ -44,6 +44,112 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 `;
 
+// AMD FidelityFX SPD-style 4-level single-pass GPU mipmap generator:
+// Computes 4 mip levels per workgroup in linear space inside shared memory (13 passes -> 4!).
+const WGSL_MIP_MULTI = /* wgsl */ `
+struct MipMultiParams {
+    srcW: u32, srcH: u32,
+    w1: u32, h1: u32,
+    w2: u32, h2: u32,
+    w3: u32, h3: u32,
+    w4: u32, h4: u32,
+    isSrgb: u32, numOut: u32,
+};
+@group(0) @binding(0) var<uniform> params: MipMultiParams;
+@group(0) @binding(1) var srcTex: texture_2d<f32>;
+@group(0) @binding(2) var dst1: texture_storage_2d<rgba8unorm, write>;
+@group(0) @binding(3) var dst2: texture_storage_2d<rgba8unorm, write>;
+@group(0) @binding(4) var dst3: texture_storage_2d<rgba8unorm, write>;
+@group(0) @binding(5) var dst4: texture_storage_2d<rgba8unorm, write>;
+
+var<workgroup> shRgba: array<vec4<f32>, 64>;
+var<workgroup> sh2: array<vec4<f32>, 16>;
+var<workgroup> sh3: array<vec4<f32>, 4>;
+
+fn srgbToLin(c: vec3<f32>) -> vec3<f32> {
+    let lo = c / 12.92;
+    let hi = pow((c + 0.055) / 1.055, vec3<f32>(2.4));
+    return select(hi, lo, c <= vec3<f32>(0.04045));
+}
+fn linToSrgb(c: vec3<f32>) -> vec3<f32> {
+    let lo = c * 12.92;
+    let hi = 1.055 * pow(max(c, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.4)) - 0.055;
+    return select(hi, lo, c <= vec3<f32>(0.0031308));
+}
+fn toOut(v: vec4<f32>) -> vec4<f32> {
+    let rgb = select(v.rgb, linToSrgb(v.rgb), params.isSrgb != 0u);
+    return vec4<f32>(clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0)), clamp(v.a, 0.0, 1.0));
+}
+
+@compute @workgroup_size(8, 8)
+fn main(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(workgroup_id) wid: vec3<u32>,
+) {
+    let lx = lid.x;
+    let ly = lid.y;
+    let x0 = min(gid.x * 2u, params.srcW - 1u);
+    let x1 = min(gid.x * 2u + 1u, params.srcW - 1u);
+    let y0 = min(gid.y * 2u, params.srcH - 1u);
+    let y1 = min(gid.y * 2u + 1u, params.srcH - 1u);
+    let p00 = textureLoad(srcTex, vec2<i32>(i32(x0), i32(y0)), 0);
+    let p10 = textureLoad(srcTex, vec2<i32>(i32(x1), i32(y0)), 0);
+    let p01 = textureLoad(srcTex, vec2<i32>(i32(x0), i32(y1)), 0);
+    let p11 = textureLoad(srcTex, vec2<i32>(i32(x1), i32(y1)), 0);
+    var v1: vec4<f32>;
+    if (params.isSrgb != 0u) {
+        let rgb = (srgbToLin(p00.rgb) + srgbToLin(p10.rgb) + srgbToLin(p01.rgb) + srgbToLin(p11.rgb)) * 0.25;
+        v1 = vec4<f32>(rgb, (p00.a + p10.a + p01.a + p11.a) * 0.25);
+    } else {
+        v1 = (p00 + p10 + p01 + p11) * 0.25;
+    }
+    if (gid.x < params.w1 && gid.y < params.h1) {
+        textureStore(dst1, vec2<i32>(i32(gid.x), i32(gid.y)), toOut(v1));
+    }
+    shRgba[ly * 8u + lx] = v1;
+    workgroupBarrier();
+
+    // Level +2 (4x4 per workgroup)
+    if (params.numOut >= 2u && lx < 4u && ly < 4u) {
+        let ox = wid.x * 4u + lx;
+        let oy = wid.y * 4u + ly;
+        let sx = lx * 2u;
+        let sy = ly * 2u;
+        let v2 = (shRgba[sy * 8u + sx] + shRgba[sy * 8u + sx + 1u]
+            + shRgba[(sy + 1u) * 8u + sx] + shRgba[(sy + 1u) * 8u + sx + 1u]) * 0.25;
+        if (ox < params.w2 && oy < params.h2) {
+            textureStore(dst2, vec2<i32>(i32(ox), i32(oy)), toOut(v2));
+        }
+        sh2[ly * 4u + lx] = v2;
+    }
+    workgroupBarrier();
+
+    // Level +3 (2x2 per workgroup)
+    if (params.numOut >= 3u && lx < 2u && ly < 2u) {
+        let ox = wid.x * 2u + lx;
+        let oy = wid.y * 2u + ly;
+        let sx = lx * 2u;
+        let sy = ly * 2u;
+        let v3 = (sh2[sy * 4u + sx] + sh2[sy * 4u + sx + 1u]
+            + sh2[(sy + 1u) * 4u + sx] + sh2[(sy + 1u) * 4u + sx + 1u]) * 0.25;
+        if (ox < params.w3 && oy < params.h3) {
+            textureStore(dst3, vec2<i32>(i32(ox), i32(oy)), toOut(v3));
+        }
+        sh3[ly * 2u + lx] = v3;
+    }
+    workgroupBarrier();
+
+    // Level +4 (1x1 per workgroup)
+    if (params.numOut >= 4u && lx == 0u && ly == 0u) {
+        let v4 = (sh3[0] + sh3[1] + sh3[2] + sh3[3]) * 0.25;
+        if (wid.x < params.w4 && wid.y < params.h4) {
+            textureStore(dst4, vec2<i32>(i32(wid.x), i32(wid.y)), toOut(v4));
+        }
+    }
+}
+`;
+
 const WGSL_FIT_ETC1S = /* wgsl */ `
 struct FitParams {
     texW: u32,
@@ -67,18 +173,19 @@ struct FitParams {
 @group(0) @binding(5) var<storage, read_write> sampleEps: array<u32>;
 @group(0) @binding(6) var<storage, read_write> sampleSels: array<u32>;
 
-fn intenVal(ti: u32, s: u32) -> i32 {
-    switch ti {
-        case 0u: { switch s { case 0u: { return -8; } case 1u: { return -2; } case 2u: { return 2; } default: { return 8; } } }
-        case 1u: { switch s { case 0u: { return -17; } case 1u: { return -5; } case 2u: { return 5; } default: { return 17; } } }
-        case 2u: { switch s { case 0u: { return -29; } case 1u: { return -9; } case 2u: { return 9; } default: { return 29; } } }
-        case 3u: { switch s { case 0u: { return -42; } case 1u: { return -13; } case 2u: { return 13; } default: { return 42; } } }
-        case 4u: { switch s { case 0u: { return -60; } case 1u: { return -18; } case 2u: { return 18; } default: { return 60; } } }
-        case 5u: { switch s { case 0u: { return -80; } case 1u: { return -24; } case 2u: { return 24; } default: { return 80; } } }
-        case 6u: { switch s { case 0u: { return -106; } case 1u: { return -33; } case 2u: { return 33; } default: { return 106; } } }
-        default: { switch s { case 0u: { return -183; } case 1u: { return -47; } case 2u: { return 47; } default: { return 183; } } }
-    }
-}
+const INTEN_TAB = array<vec4<i32>, 8>(
+    vec4<i32>(-8, -2, 2, 8),
+    vec4<i32>(-17, -5, 5, 17),
+    vec4<i32>(-29, -9, 9, 29),
+    vec4<i32>(-42, -13, 13, 42),
+    vec4<i32>(-60, -18, 18, 60),
+    vec4<i32>(-80, -24, 24, 80),
+    vec4<i32>(-106, -33, 33, 106),
+    vec4<i32>(-183, -47, 47, 183),
+);
+const INTEN_T0 = array<i32, 8>(-5, -11, -19, -28, -39, -52, -70, -115);
+const INTEN_T2 = array<i32, 8>(5, 11, 19, 28, 39, 52, 70, 115);
+
 fn expand5(v: u32) -> i32 { return i32((v << 3u) | (v >> 2u)); }
 fn quant5(v: i32) -> u32 { return u32((clamp(v, 0, 255) * 31 + 127) / 255); }
 
@@ -91,7 +198,7 @@ fn fitBlock(pix: array<vec3<i32>, 16>, perceptual: bool) -> vec2<u32> {
 
     var dl: array<i32, 16>;
     var maxAbs: i32 = 0;
-    var sumSq: f32 = 0.0;
+    var sumSq: i32 = 0;
     for (var i = 0u; i < 16u; i++) {
         var d: i32;
         if (perceptual) {
@@ -101,26 +208,29 @@ fn fitBlock(pix: array<vec3<i32>, 16>, perceptual: bool) -> vec2<u32> {
         }
         dl[i] = d;
         maxAbs = max(maxAbs, abs(d));
-        sumSq += f32(d * d);
+        sumSq += d * d;
     }
 
     let r5_0 = quant5(mr); let g5_0 = quant5(mg); let b5_0 = quant5(mb);
     if (maxAbs <= 1) {
         let er = expand5(r5_0); let eg = expand5(g5_0); let eb = expand5(b5_0);
-        let em = (mr - (er - 2)) * (mr - (er - 2)) + (mg - (eg - 2)) * (mg - (eg - 2)) + (mb - (eb - 2)) * (mb - (eb - 2));
-        let ep = (mr - (er + 2)) * (mr - (er + 2)) + (mg - (eg + 2)) * (mg - (eg + 2)) + (mb - (eb + 2)) * (mb - (eb + 2));
+        let dr0 = mr - (er - 2); let dg0 = mg - (eg - 2); let db0 = mb - (eb - 2);
+        let dr1 = mr - (er + 2); let dg1 = mg - (eg + 2); let db1 = mb - (eb + 2);
+        let em = dr0 * dr0 + dg0 * dg0 + db0 * db0;
+        let ep = dr1 * dr1 + dg1 * dg1 + db1 * db1;
         return vec2<u32>(r5_0 | (g5_0 << 5u) | (b5_0 << 10u), select(0xAAAAAAAAu, 0x55555555u, em <= ep));
     }
 
-    let targetHi = max(sqrt(sumSq * 0.0625) * 1.48, f32(maxAbs) * 0.72);
+    // Exact integer threshold compare: zero f32 conversions, zero sqrt!
+    let v = sumSq >> 4u;
     var approxI: u32 = 7u;
-    if (targetHi <= 12.5) { approxI = 0u; }
-    else if (targetHi <= 23.0) { approxI = 1u; }
-    else if (targetHi <= 35.5) { approxI = 2u; }
-    else if (targetHi <= 51.0) { approxI = 3u; }
-    else if (targetHi <= 70.0) { approxI = 4u; }
-    else if (targetHi <= 93.0) { approxI = 5u; }
-    else if (targetHi <= 144.0) { approxI = 6u; }
+    if (v <= 71 && maxAbs <= 17) { approxI = 0u; }
+    else if (v <= 241 && maxAbs <= 31) { approxI = 1u; }
+    else if (v <= 575 && maxAbs <= 49) { approxI = 2u; }
+    else if (v <= 1187 && maxAbs <= 70) { approxI = 3u; }
+    else if (v <= 2237 && maxAbs <= 97) { approxI = 4u; }
+    else if (v <= 3948 && maxAbs <= 129) { approxI = 5u; }
+    else if (v <= 9466 && maxAbs <= 200) { approxI = 6u; }
 
     let startI = select(0u, approxI - 1u, approxI > 0u);
     let endI = min(approxI + 1u, 7u);
@@ -130,17 +240,18 @@ fn fitBlock(pix: array<vec3<i32>, 16>, perceptual: bool) -> vec2<u32> {
     var bestEp: u32 = r5_0 | (g5_0 << 5u) | (b5_0 << 10u) | (approxI << 15u);
 
     for (var ti = startI; ti <= endI; ti++) {
-        let t0 = (intenVal(ti, 0u) + intenVal(ti, 1u)) / 2;
-        let t2 = (intenVal(ti, 2u) + intenVal(ti, 3u)) / 2;
+        let tab = INTEN_TAB[ti];
+        let t0 = INTEN_T0[ti];
+        let t2 = INTEN_T2[ti];
         var drAcc = sr; var dgAcc = sg; var dbAcc = sb;
         var err: u32 = 0u;
         for (var i = 0u; i < 16u; i++) {
             let d = dl[i];
-            var s: u32 = 3u;
-            if (d < t0) { s = 0u; }
-            else if (d < 0) { s = 1u; }
-            else if (d < t2) { s = 2u; }
-            let off = intenVal(ti, s);
+            let off = select(
+                select(tab.w, tab.z, d < t2),
+                select(tab.y, tab.x, d < t0),
+                d < 0
+            );
             drAcc -= off; dgAcc -= off; dbAcc -= off;
             let dr = pix[i].x - clamp(er0 + off, 0, 255);
             let dg = pix[i].y - clamp(eg0 + off, 0, 255);
@@ -148,11 +259,11 @@ fn fitBlock(pix: array<vec3<i32>, 16>, perceptual: bool) -> vec2<u32> {
             if (perceptual) { err += u32(dr * dr * 3 + dg * dg * 6 + db * db); }
             else { err += u32(dr * dr + dg * dg + db * db); }
         }
-        let rr5 = quant5((drAcc + 8) >> 4u);
-        let rg5 = quant5((dgAcc + 8) >> 4u);
-        let rb5 = quant5((dbAcc + 8) >> 4u);
         if (err < bestErr) {
             bestErr = err;
+            let rr5 = quant5((drAcc + 8) >> 4u);
+            let rg5 = quant5((dgAcc + 8) >> 4u);
+            let rb5 = quant5((dbAcc + 8) >> 4u);
             bestEp = rr5 | (rg5 << 5u) | (rb5 << 10u) | (ti << 15u);
         }
     }
@@ -161,21 +272,24 @@ fn fitBlock(pix: array<vec3<i32>, 16>, perceptual: bool) -> vec2<u32> {
     let bg = expand5((bestEp >> 5u) & 31u);
     let bb = expand5((bestEp >> 10u) & 31u);
     let bi = (bestEp >> 15u) & 7u;
+    let btab = INTEN_TAB[bi];
+    // Precompute 4-color palette once per block (zero clamp inside 16-pixel loop!)
+    let p0 = clamp(vec3<i32>(br, bg, bb) + vec3<i32>(btab.x), vec3<i32>(0), vec3<i32>(255));
+    let p1 = clamp(vec3<i32>(br, bg, bb) + vec3<i32>(btab.y), vec3<i32>(0), vec3<i32>(255));
+    let p2 = clamp(vec3<i32>(br, bg, bb) + vec3<i32>(btab.z), vec3<i32>(0), vec3<i32>(255));
+    let p3 = clamp(vec3<i32>(br, bg, bb) + vec3<i32>(btab.w), vec3<i32>(0), vec3<i32>(255));
+    let w = select(vec3<i32>(1, 1, 1), vec3<i32>(3, 6, 1), perceptual);
     var finalSel: u32 = 0u;
     for (var i = 0u; i < 16u; i++) {
         let p = pix[i];
-        var be: i32 = 0x7FFFFFFF;
-        var bs: u32 = 0u;
-        for (var s = 0u; s < 4u; s++) {
-            let off = intenVal(bi, s);
-            let dr = p.x - clamp(br + off, 0, 255);
-            let dg = p.y - clamp(bg + off, 0, 255);
-            let db = p.z - clamp(bb + off, 0, 255);
-            var e: i32;
-            if (perceptual) { e = dr * dr * 3 + dg * dg * 6 + db * db; }
-            else { e = dr * dr + dg * dg + db * db; }
-            if (e < be) { be = e; bs = s; }
-        }
+        let d0 = p - p0; let e0 = dot(d0 * d0, w);
+        let d1 = p - p1; let e1 = dot(d1 * d1, w);
+        let d2 = p - p2; let e2 = dot(d2 * d2, w);
+        let d3 = p - p3; let e3 = dot(d3 * d3, w);
+        var be = e0; var bs: u32 = 0u;
+        if (e1 < be) { be = e1; bs = 1u; }
+        if (e2 < be) { be = e2; bs = 2u; }
+        if (e3 < be) { bs = 3u; }
         finalSel |= bs << (i * 2u);
     }
     return vec2<u32>(bestEp, finalSel);
@@ -432,10 +546,16 @@ async function getGpuState() {
                     sampleEpsRead: null, sampleSelsRead: null,
                     epLutBuf: null,
                     selCbBuf: null,
+                    texes: null, texW: 0, texH: 0,
+                    dummyTexes: null,
                 },
                 mipPipeline: device.createComputePipeline({
                     layout: 'auto',
                     compute: { module: device.createShaderModule({ code: WGSL_MIP }), entryPoint: 'main' }
+                }),
+                mipMultiPipeline: device.createComputePipeline({
+                    layout: 'auto',
+                    compute: { module: device.createShaderModule({ code: WGSL_MIP_MULTI }), entryPoint: 'main' }
                 }),
                 fitPipeline: device.createComputePipeline({
                     layout: 'auto',
@@ -460,6 +580,20 @@ export async function releaseBelowKtxResources() {
     const gpu = await gpuStatePromise;
     if (!gpu) return;
     const p = gpu.pool;
+    if (Array.isArray(p.texes)) {
+        for (const t of p.texes) {
+            try { t.destroy(); } catch { /* ignore */ }
+        }
+        p.texes = null;
+        p.texW = 0;
+        p.texH = 0;
+    }
+    if (Array.isArray(p.dummyTexes)) {
+        for (const t of p.dummyTexes) {
+            try { t.destroy(); } catch { /* ignore */ }
+        }
+        p.dummyTexes = null;
+    }
     for (const k of Object.keys(p)) {
         const v = p[k];
         if (v && typeof v === 'object' && typeof v.destroy === 'function') {
@@ -544,44 +678,51 @@ function popcnt32(x) {
     return (((x + (x >>> 4)) & 0x0F0F0F0F) * 0x01010101) >>> 24;
 }
 
+const _cbLo = new Uint32Array(1024);
+const _cbHi = new Uint32Array(1024);
+const _cbAssign = new Uint8Array(1024);
+const _cbCounts = new Uint16Array(32);
+const _cbCursor = new Uint16Array(32);
+const _packedSelCb = new Uint32Array(3169);
+
 function buildCoarseBucketsForGpu(selCb) {
     const cbLen = selCb.length;
-    const cbLo = new Uint32Array(cbLen);
-    const cbHi = new Uint32Array(cbLen);
     for (let i = 0; i < cbLen; i++) {
-        const [lo, hi] = selToThermPair(selCb[i]);
-        cbLo[i] = lo;
-        cbHi[i] = hi;
+        const s = selCb[i];
+        _cbLo[i] = (THERM_LUT_JS[s & 0xFF] | (THERM_LUT_JS[(s >>> 8) & 0xFF] << 12)) >>> 0;
+        _cbHi[i] = (THERM_LUT_JS[(s >>> 16) & 0xFF] | (THERM_LUT_JS[s >>> 24] << 12)) >>> 0;
     }
     const numCoarse = Math.min(24, cbLen);
-    const packedU32 = new Uint32Array(3169);
+    _cbCounts.fill(0, 0, numCoarse);
     for (let c = 0; c < numCoarse; c++) {
         const idx = Math.floor((c * cbLen) / numCoarse);
-        packedU32[c * 2] = cbLo[idx];
-        packedU32[c * 2 + 1] = cbHi[idx];
+        _packedSelCb[c * 2] = _cbLo[idx];
+        _packedSelCb[c * 2 + 1] = _cbHi[idx];
     }
-    const buckets = Array.from({ length: numCoarse }, () => []);
     for (let ci = 0; ci < cbLen; ci++) {
         let bc = 0, bd = 0xFFFFFFFF;
-        const lo = cbLo[ci], hi = cbHi[ci];
+        const lo = _cbLo[ci], hi = _cbHi[ci];
         for (let c = 0; c < numCoarse; c++) {
-            const d = popcnt32(lo ^ packedU32[c * 2]) + popcnt32(hi ^ packedU32[c * 2 + 1]);
+            const d = popcnt32(lo ^ _packedSelCb[c * 2]) + popcnt32(hi ^ _packedSelCb[c * 2 + 1]);
             if (d < bd) { bd = d; bc = c; }
         }
-        buckets[bc].push(ci);
+        _cbAssign[ci] = bc;
+        _cbCounts[bc]++;
     }
     let pos = 0;
     for (let c = 0; c < numCoarse; c++) {
-        packedU32[64 + c] = pos;
-        for (const ci of buckets[c]) {
-            packedU32[97 + pos * 2] = cbLo[ci];
-            packedU32[97 + pos * 2 + 1] = cbHi[ci];
-            packedU32[2145 + pos] = ci;
-            pos++;
-        }
+        _packedSelCb[64 + c] = pos;
+        _cbCursor[c] = pos;
+        pos += _cbCounts[c];
     }
-    packedU32[64 + numCoarse] = pos;
-    return { numCoarse, cbLen, packedU32 };
+    _packedSelCb[64 + numCoarse] = pos;
+    for (let ci = 0; ci < cbLen; ci++) {
+        const p = _cbCursor[_cbAssign[ci]]++;
+        _packedSelCb[97 + p * 2] = _cbLo[ci];
+        _packedSelCb[97 + p * 2 + 1] = _cbHi[ci];
+        _packedSelCb[2145 + p] = ci;
+    }
+    return { numCoarse, cbLen, packedU32: _packedSelCb };
 }
 
 function mipCount(w, h) {
@@ -609,11 +750,13 @@ function isMobileOrIOS() {
         (globalThis.navigator?.maxTouchPoints > 1 && /Macintosh/i.test(ua));
 }
 
-async function decodeBitmapResized(imageBytes, mimeType, maxDimension) {
+async function decodeBitmapResized(imageBytes, mimeType, maxDimension, skipOpts = false) {
     const blob = new Blob([imageBytes], mimeType ? { type: mimeType } : undefined);
     let raw;
     try {
-        raw = await createImageBitmap(blob, { premultiplyAlpha: 'none', colorSpaceConversion: 'none' });
+        raw = skipOpts
+            ? await createImageBitmap(blob)
+            : await createImageBitmap(blob, { premultiplyAlpha: 'none', colorSpaceConversion: 'none' });
     } catch {
         // Older Safari/iOS WebKit fallback when options object is unsupported.
         raw = await createImageBitmap(blob);
@@ -666,9 +809,10 @@ export async function encodeBelowKtx(imageBytes, options = {}) {
         throw new Error('WASM SIMD128 is not supported in this browser.');
     }
 
+    const sniff = sniffImageAlpha(imageBytes, mimeType);
     const [wasm, decoded] = await Promise.all([
         getWasmInstance(wasmUrl),
-        decodeBitmapResized(imageBytes, mimeType, maxDimension),
+        decodeBitmapResized(imageBytes, mimeType, maxDimension, sniff.isJpeg && isInputSRGB),
     ]);
     const tInit = performance.now();
     const { bitmap, width, height, srcWidth, srcHeight, resized } = decoded;
@@ -678,7 +822,7 @@ export async function encodeBelowKtx(imageBytes, options = {}) {
             throw new Error(`glTF KTX2 requires dimensions divisible by 4 (${width}x${height}).`);
         }
 
-        const { guaranteedOpaque } = sniffImageAlpha(imageBytes, mimeType);
+        const { guaranteedOpaque } = sniff;
         const gpu = useWebGPU ? await getGpuState() : null;
         if (gpu) {
             try {
@@ -702,6 +846,8 @@ export async function encodeBelowKtx(imageBytes, options = {}) {
             throw new Error('OffscreenCanvas is unavailable in this worker.');
         }
         const channels = guaranteedOpaque ? 3 : 4;
+        const useFastRgbaStrip = guaranteedOpaque && typeof wasm.bk_stream_strip_rgba === 'function';
+        const uploadChannels = useFastRgbaStrip ? 4 : channels;
         const maxStrip = isMobileOrIOS() ? 256 : 512;
         const stripH = Math.min(height, maxStrip);
         const canvas = new OffscreenCanvas(width, stripH);
@@ -710,21 +856,26 @@ export async function encodeBelowKtx(imageBytes, options = {}) {
             throw new Error('Unable to create a texture decoding context.');
         }
 
-        const stripBytes = width * stripH * channels;
+        const stripBytes = width * stripH * uploadChannels;
         const stripPtr = wasm.bk_alloc(stripBytes);
         let rc = wasm.bk_stream_begin(width, height, channels, isInputSRGB ? 1 : 0, guaranteedOpaque ? 0 : 1);
         let hasAlphaDetected = false;
         if (rc === 0) {
             try {
-                // For PNG/WebP, check alpha while copying strips!
                 const copyAndFeed = (y, h) => {
                     if (canvas.height !== h) canvas.height = h;
-                    ctx.clearRect(0, 0, width, h);
+                    if (!guaranteedOpaque) ctx.clearRect(0, 0, width, h);
                     ctx.drawImage(bitmap, 0, y, width, h, 0, 0, width, h);
                     let id = ctx.getImageData(0, 0, width, h);
                     const src = id.data;
-                    const len = width * h * channels;
+                    const len = width * h * uploadChannels;
                     const dst = new Uint8Array(wasm.memory.buffer, stripPtr, len);
+                    if (useFastRgbaStrip) {
+                        // Native memcpy + WASM SIMD128 RGB extraction (eliminates ~100ms JS scalar loop on WebKit!)
+                        dst.set(src);
+                        id = null;
+                        return wasm.bk_stream_strip_rgba(stripPtr, len, y, h, effort);
+                    }
                     if (channels === 3) {
                         for (let s = 0, d = 0; s < src.length; s += 4, d += 3) {
                             dst[d] = src[s];
@@ -793,16 +944,22 @@ export async function encodeBelowKtx(imageBytes, options = {}) {
 }
 
 async function encodeViaWebGPU(gpu, wasm, bitmap, width, height, isInputSRGB, qualityLevel, effort, guaranteedOpaque, tStart, tInit) {
-    const { device, pool, mipPipeline, fitPipeline, assignPipeline, alphaPipeline } = gpu;
+    const { device, pool, mipPipeline, mipMultiPipeline, fitPipeline, assignPipeline, alphaPipeline } = gpu;
     const { levels, slices, totalRgbBlocks } = computeSlices(width, height);
     const tGpu0 = performance.now();
     const useGpuAssign = Boolean(assignPipeline) && typeof wasm.bk_ep_build_from_hist === 'function';
 
-    const gpuTexes = [];
     const tempBufs = [];
-    try {
+    // Pool GPU mip chain textures across textures of identical dimensions (avoids 14 Metal create/destroy per call!)
+    if (!pool.texes || pool.texW !== width || pool.texH !== height || pool.texes.length !== levels) {
+        if (Array.isArray(pool.texes)) {
+            for (const t of pool.texes) {
+                try { t.destroy(); } catch { /* ignore */ }
+            }
+        }
+        pool.texes = [];
         for (let i = 0; i < levels; i++) {
-            gpuTexes.push(device.createTexture({
+            pool.texes.push(device.createTexture({
                 size: [slices[i].w, slices[i].h],
                 format: 'rgba8unorm',
                 usage: i === 0
@@ -810,6 +967,12 @@ async function encodeViaWebGPU(gpu, wasm, bitmap, width, height, isInputSRGB, qu
                     : (GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING),
             }));
         }
+        pool.texW = width;
+        pool.texH = height;
+    }
+    const gpuTexes = pool.texes;
+    const texViews = gpuTexes.map((t) => t.createView());
+    try {
         device.queue.copyExternalImageToTexture({ source: bitmap }, { texture: gpuTexes[0] }, [width, height]);
 
         const enc0 = device.createCommandEncoder();
@@ -829,7 +992,7 @@ async function encodeViaWebGPU(gpu, wasm, bitmap, width, height, isInputSRGB, qu
                 layout: alphaPipeline.getBindGroupLayout(0),
                 entries: [
                     { binding: 0, resource: { buffer: alphaUni } },
-                    { binding: 1, resource: gpuTexes[0].createView() },
+                    { binding: 1, resource: texViews[0] },
                     { binding: 2, resource: { buffer: flagBuf } },
                 ]
             }));
@@ -838,37 +1001,62 @@ async function encodeViaWebGPU(gpu, wasm, bitmap, width, height, isInputSRGB, qu
             enc0.copyBufferToBuffer(flagBuf, 0, flagRead, 0, 4);
         }
 
-        // Pack all mip uniforms into one 256-byte-aligned buffer!
+        // AMD FidelityFX SPD-style 4-level-per-pass mipmap generation (13 passes -> 4 passes at 8K!)
         const uniAlign = 256;
-        const mipUniBuf = levels > 1
-            ? device.createBuffer({ size: Math.max(uniAlign, (levels - 1) * uniAlign), usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST })
-            : null;
-        if (mipUniBuf) {
+        if (levels > 1) {
+            if (!pool.dummyTexes) {
+                pool.dummyTexes = [0, 1, 2].map(() => device.createTexture({
+                    size: [1, 1],
+                    format: 'rgba8unorm',
+                    usage: GPUTextureUsage.STORAGE_BINDING,
+                }));
+            }
+            const dummyViews = pool.dummyTexes.map((t) => t.createView());
+            const batches = [];
+            let cur = 0;
+            while (cur < levels - 1) {
+                const rem = (levels - 1) - cur;
+                const numOut = Math.min(4, rem);
+                batches.push({ cur, numOut });
+                cur += numOut;
+            }
+            const mipUniBuf = device.createBuffer({ size: batches.length * uniAlign, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
             tempBufs.push(mipUniBuf);
-            const mipUniData = new Uint32Array(((levels - 1) * uniAlign) / 4);
-            for (let i = 0; i < levels - 1; i++) {
-                const s = slices[i], d = slices[i + 1];
-                const o = (i * uniAlign) / 4;
-                mipUniData[o] = s.w;
-                mipUniData[o + 1] = s.h;
-                mipUniData[o + 2] = d.w;
-                mipUniData[o + 3] = d.h;
-                mipUniData[o + 4] = isInputSRGB ? 1 : 0;
+            const mipUniData = new Uint32Array((batches.length * uniAlign) / 4);
+            for (let bi = 0; bi < batches.length; bi++) {
+                const { cur: c, numOut } = batches[bi];
+                const o = (bi * uniAlign) / 4;
+                const s0 = slices[c];
+                const s1 = slices[c + 1];
+                const s2 = slices[Math.min(c + 2, levels - 1)];
+                const s3 = slices[Math.min(c + 3, levels - 1)];
+                const s4 = slices[Math.min(c + 4, levels - 1)];
+                mipUniData[o] = s0.w; mipUniData[o + 1] = s0.h;
+                mipUniData[o + 2] = s1.w; mipUniData[o + 3] = s1.h;
+                mipUniData[o + 4] = s2.w; mipUniData[o + 5] = s2.h;
+                mipUniData[o + 6] = s3.w; mipUniData[o + 7] = s3.h;
+                mipUniData[o + 8] = s4.w; mipUniData[o + 9] = s4.h;
+                mipUniData[o + 10] = isInputSRGB ? 1 : 0;
+                mipUniData[o + 11] = numOut;
             }
             device.queue.writeBuffer(mipUniBuf, 0, mipUniData);
-            for (let i = 0; i < levels - 1; i++) {
-                const d = slices[i + 1];
+            for (let bi = 0; bi < batches.length; bi++) {
+                const { cur: c, numOut } = batches[bi];
+                const s1 = slices[c + 1];
                 const mp = enc0.beginComputePass();
-                mp.setPipeline(mipPipeline);
+                mp.setPipeline(mipMultiPipeline);
                 mp.setBindGroup(0, device.createBindGroup({
-                    layout: mipPipeline.getBindGroupLayout(0),
+                    layout: mipMultiPipeline.getBindGroupLayout(0),
                     entries: [
-                        { binding: 0, resource: { buffer: mipUniBuf, offset: i * uniAlign, size: 32 } },
-                        { binding: 1, resource: gpuTexes[i].createView() },
-                        { binding: 2, resource: gpuTexes[i + 1].createView() },
+                        { binding: 0, resource: { buffer: mipUniBuf, offset: bi * uniAlign, size: 48 } },
+                        { binding: 1, resource: texViews[c] },
+                        { binding: 2, resource: texViews[c + 1] },
+                        { binding: 3, resource: numOut >= 2 ? texViews[c + 2] : dummyViews[0] },
+                        { binding: 4, resource: numOut >= 3 ? texViews[c + 3] : dummyViews[1] },
+                        { binding: 5, resource: numOut >= 4 ? texViews[c + 4] : dummyViews[2] },
                     ]
                 }));
-                mp.dispatchWorkgroups(Math.ceil(d.w / 8), Math.ceil(d.h / 8));
+                mp.dispatchWorkgroups(Math.ceil(s1.w / 8), Math.ceil(s1.h / 8));
                 mp.end();
             }
         }
@@ -933,7 +1121,7 @@ async function encodeViaWebGPU(gpu, wasm, bitmap, width, height, isInputSRGB, qu
                 layout: fitPipeline.getBindGroupLayout(0),
                 entries: [
                     { binding: 0, resource: { buffer: fitUniBuf, offset: i * uniAlign, size: 48 } },
-                    { binding: 1, resource: gpuTexes[i].createView() },
+                    { binding: 1, resource: texViews[i] },
                     { binding: 2, resource: { buffer: epBuf } },
                     { binding: 3, resource: { buffer: selBuf } },
                     { binding: 4, resource: { buffer: pool.epHistBuf } },
@@ -958,10 +1146,6 @@ async function encodeViaWebGPU(gpu, wasm, bitmap, width, height, isInputSRGB, qu
                 pool.sampleSelsRead.mapAsync(GPUMapMode.READ, 0, sampleBytes),
             ]);
             const tHistDone = performance.now();
-
-            // Free GPU mip textures right away while building codebooks on CPU!
-            for (const t of gpuTexes) t.destroy();
-            gpuTexes.length = 0;
 
             const histPtr = wasm.bk_alloc(HIST_BYTES);
             const lutPtr = wasm.bk_alloc((1 << 18) * 2); // 512 KiB flat u16 LUT
@@ -1101,8 +1285,6 @@ async function encodeViaWebGPU(gpu, wasm, bitmap, width, height, isInputSRGB, qu
         new Uint8Array(wasm.memory.buffer, epPtr, byteLen).set(new Uint8Array(epRead.getMappedRange()));
         new Uint8Array(wasm.memory.buffer, selPtr, byteLen).set(new Uint8Array(selRead.getMappedRange()));
         epRead.unmap(); selRead.unmap();
-        for (const t of gpuTexes) t.destroy();
-        gpuTexes.length = 0;
 
         const tPack0 = performance.now();
         const rc = wasm.bk_encode_blocks(epPtr, selPtr, totalBlocks, width, height, isInputSRGB ? 1 : 0, hasAlpha ? 1 : 0, qualityLevel, effort);
@@ -1135,9 +1317,6 @@ async function encodeViaWebGPU(gpu, wasm, bitmap, width, height, isInputSRGB, qu
     } finally {
         for (const b of tempBufs) {
             try { b.destroy(); } catch { /* ignore */ }
-        }
-        for (const t of gpuTexes) {
-            try { t.destroy(); } catch { /* ignore */ }
         }
     }
 }

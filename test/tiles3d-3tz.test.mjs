@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import zlib from 'node:zlib';
 
 import { Document, NodeIO } from '@gltf-transform/core';
 import {
@@ -60,12 +61,14 @@ async function createNodeIO() {
         draco3d.createEncoderModule(),
         draco3d.createDecoderModule(),
     ]);
-    return new NodeIO()
+    const io = new NodeIO()
         .registerExtensions([...ALL_EXTENSIONS, KHRDracoMeshCompression, KHRTextureBasisu])
         .registerDependencies({
             'draco3d.encoder': encoder,
             'draco3d.decoder': decoder,
         });
+    io._dracoEncoder = encoder;
+    return io;
 }
 
 function verifyArchiveWithExternalTools(archiveBytes, label) {
@@ -355,6 +358,10 @@ test('MD5 matches node:crypto across empty, short, UTF-8, and multi-block inputs
 
 test('CRC-32 matches IEEE 802.3 vector and normalize3tzPath normalizes cleanly', () => {
     assert.equal(crc32('123456789'), 0xcbf43926);
+    const sample = new Uint8Array(4099);
+    for (let i = 0; i < sample.length; i++) sample[i] = (i * 73 + 19) & 0xff;
+    assert.equal(crc32(sample), zlib.crc32(sample) >>> 0);
+    assert.equal(crc32(sample.subarray(3, 4096)), zlib.crc32(sample.subarray(3, 4096)) >>> 0);
     assert.equal(normalize3tzPath('/tiles\\a/./b/../c.glb'), 'tiles/a/c.glb');
     assert.equal(normalize3tzPath('\\tileset.json'), 'tileset.json');
 });
@@ -436,7 +443,7 @@ test('buildTileset3tz builds valid multi-page HLOD .3tz with external vs embedde
 test('buildTileset3tz parallel DAG scheduler (encodeTileFn + concurrency) matches single-thread', async () => {
     const io = await createNodeIO();
     const { doc, totalTris } = buildSyntheticMultiPageDoc(4, 24, 24);
-    const deps = { Document, io, MeshoptSimplifier, draco, KHRDracoMeshCompression, compactPrimitive, prune, KHRTextureBasisu };
+    const deps = { Document, io, dracoEncoder: io._dracoEncoder, MeshoptSimplifier, draco, KHRDracoMeshCompression, compactPrimitive, prune, KHRTextureBasisu };
 
     let peakInFlight = 0;
     let inFlight = 0;
@@ -444,6 +451,7 @@ test('buildTileset3tz parallel DAG scheduler (encodeTileFn + concurrency) matche
         maxLeafTriangles: 400,
         branchFactor: 4,
         textureMode: 'external',
+        archiveOptions: { crc32Fn: zlib.crc32 },
         concurrency: 4,
         encodeTileFn: async (job, sceneMeta) => {
             inFlight++;
@@ -462,6 +470,18 @@ test('buildTileset3tz parallel DAG scheduler (encodeTileFn + concurrency) matche
     verifyArchiveWithExternalTools(parRes.archive, 'synth-par');
     assert.equal(check.leafTrianglesTotal, totalTris);
     assert.equal(parRes.stats.concurrency, 4);
+
+    // Also verify opt-in Karras bit-boundary Morton LBVH partitioner produces a valid archive.
+    const mortonRes = await buildTileset3tz(doc, deps, {
+        maxLeafTriangles: 400,
+        branchFactor: 4,
+        partitioner: 'morton',
+        textureMode: 'external',
+        archiveOptions: { crc32Fn: zlib.crc32 },
+    });
+    const mCheck = await verifyTilesetTree(mortonRes.archive, io, { checkVertexContainment: true, textureMode: 'external' });
+    verifyArchiveWithExternalTools(mortonRes.archive, 'synth-morton');
+    assert.equal(mCheck.leafTrianglesTotal, totalTris);
 });
 
 // ---------------------------------------------------------------------------
@@ -508,11 +528,13 @@ test('Real models: Awhina.glb & K XI & New Hope -> valid 3D Tiles 1.1 .3tz', asy
             maxLeafTriangles: cfg.maxLeafTriangles,
             textureMode: 'external',
             ktx2Map,
+            archiveOptions: { crc32Fn: zlib.crc32 },
         });
         const embRes = await buildTileset3tz(doc, deps, {
             maxLeafTriangles: cfg.maxLeafTriangles,
             textureMode: 'embedded',
             ktx2Map,
+            archiveOptions: { crc32Fn: zlib.crc32 },
         });
 
         const check = await verifyTilesetTree(extRes.archive, io, { checkVertexContainment: true, textureMode: 'external' });

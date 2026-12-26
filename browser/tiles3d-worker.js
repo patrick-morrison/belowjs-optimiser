@@ -56,6 +56,7 @@ async function getDeps() {
             return {
                 Document,
                 io,
+                dracoEncoder: encoder,
                 MeshoptSimplifier,
                 KHRDracoMeshCompression,
                 KHRTextureBasisu,

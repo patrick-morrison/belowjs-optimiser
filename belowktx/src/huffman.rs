@@ -113,6 +113,8 @@ fn enforce_max_code_size(num_codes: &mut [i32; MAX_INTERNAL_CODE_SIZE + 1], tota
 pub struct HuffmanTable {
     pub codes: Vec<u16>,
     pub code_sizes: Vec<u8>,
+    /// Packed `(code_size as u32) | ((code as u32) << 8)` for 1-load Huffman emission!
+    pub packed: Vec<u32>,
 }
 
 impl HuffmanTable {
@@ -177,7 +179,12 @@ impl HuffmanTable {
             codes[i] = rev as u16;
         }
 
-        Self { codes, code_sizes }
+        let mut packed = vec![0u32; num_syms];
+        for i in 0..num_syms {
+            packed[i] = (code_sizes[i] as u32) | ((codes[i] as u32) << 8);
+        }
+
+        Self { codes, code_sizes, packed }
     }
 
     #[inline]
@@ -199,13 +206,22 @@ pub struct BitWriter {
 
 impl BitWriter {
     pub fn with_capacity(cap: usize) -> Self {
-        Self { bytes: vec![0u8; cap.max(64)], pos: 0, bit_buf: 0, bit_count: 0 }
+        let bytes = Vec::with_capacity(cap.max(64));
+        Self { bytes, pos: 0, bit_buf: 0, bit_count: 0 }
     }
 
     #[cold]
     fn grow(&mut self) {
-        let new_len = (self.bytes.len() * 2).max(self.pos + 64);
-        self.bytes.resize(new_len, 0);
+        let new_cap = (self.bytes.capacity() * 2).max(self.pos + 64);
+        self.bytes.reserve(new_cap - self.bytes.len());
+    }
+
+    #[inline(always)]
+    pub fn ensure(&mut self, extra: usize) {
+        if self.pos + extra > self.bytes.capacity() {
+            let new_cap = (self.bytes.capacity() * 2).max(self.pos + extra + 64);
+            self.bytes.reserve(new_cap - self.bytes.len());
+        }
     }
 
     #[inline(always)]
@@ -216,12 +232,32 @@ impl BitWriter {
         self.bit_buf |= (bits as u64) << self.bit_count;
         self.bit_count += num_bits;
         if self.bit_count >= 32 {
-            if self.pos + 4 > self.bytes.len() {
+            if self.pos + 4 > self.bytes.capacity() {
                 self.grow();
             }
-            let chunk = (self.bit_buf as u32).to_le_bytes();
+            let chunk = (self.bit_buf as u32).to_le();
             unsafe {
-                std::ptr::copy_nonoverlapping(chunk.as_ptr(), self.bytes.as_mut_ptr().add(self.pos), 4);
+                std::ptr::write_unaligned(self.bytes.as_mut_ptr().add(self.pos) as *mut u32, chunk);
+            }
+            self.pos += 4;
+            self.bit_buf >>= 32;
+            self.bit_count -= 32;
+        }
+    }
+
+    /// Hot-path Huffman emission: 1 packed load, zero `num_bits == 0` check, zero capacity branch!
+    /// Caller MUST call `ensure(...)` once per row (max 8 bytes/block).
+    #[inline(always)]
+    pub fn put_code_unchecked(&mut self, sym: usize, tab: &HuffmanTable) {
+        let p = unsafe { *tab.packed.get_unchecked(sym) };
+        let cs = p & 0xFF;
+        let code = p >> 8;
+        self.bit_buf |= (code as u64) << self.bit_count;
+        self.bit_count += cs;
+        if self.bit_count >= 32 {
+            let chunk = (self.bit_buf as u32).to_le();
+            unsafe {
+                std::ptr::write_unaligned(self.bytes.as_mut_ptr().add(self.pos) as *mut u32, chunk);
             }
             self.pos += 4;
             self.bit_buf >>= 32;
@@ -231,8 +267,9 @@ impl BitWriter {
 
     #[inline(always)]
     pub fn put_code(&mut self, sym: usize, tab: &HuffmanTable) {
-        let cs = unsafe { *tab.code_sizes.get_unchecked(sym) } as u32;
-        let code = unsafe { *tab.codes.get_unchecked(sym) } as u32;
+        let p = unsafe { *tab.packed.get_unchecked(sym) };
+        let cs = p & 0xFF;
+        let code = p >> 8;
         self.put_bits(code, cs);
     }
 
@@ -251,16 +288,19 @@ impl BitWriter {
     }
 
     pub fn flush(mut self) -> Vec<u8> {
-        if self.pos + 8 > self.bytes.len() {
+        if self.pos + 8 > self.bytes.capacity() {
             self.grow();
         }
-        while self.bit_count > 0 {
-            self.bytes[self.pos] = self.bit_buf as u8;
-            self.pos += 1;
-            self.bit_buf >>= 8;
-            self.bit_count = self.bit_count.saturating_sub(8);
+        unsafe {
+            let ptr = self.bytes.as_mut_ptr();
+            while self.bit_count > 0 {
+                *ptr.add(self.pos) = self.bit_buf as u8;
+                self.pos += 1;
+                self.bit_buf >>= 8;
+                self.bit_count = self.bit_count.saturating_sub(8);
+            }
+            self.bytes.set_len(self.pos);
         }
-        self.bytes.truncate(self.pos);
         self.bytes
     }
 
