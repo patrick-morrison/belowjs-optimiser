@@ -7,7 +7,8 @@ BUILD_JSON="$ROOT/browser/below-build.json"
 VERSION="0.1.0"
 RUSTFLAGS_VAL="-C target-feature=+simd128"
 
-RUSTFLAGS="$RUSTFLAGS_VAL" cargo build \
+# Leave this computer's folder names out of the file.
+RUSTFLAGS="$RUSTFLAGS_VAL --remap-path-prefix=$ROOT=/below --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo" cargo build \
   --profile wasm-release \
   --target wasm32-unknown-unknown \
   --manifest-path "$ROOT/below-rs/Cargo.toml" \
