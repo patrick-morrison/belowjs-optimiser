@@ -14,6 +14,9 @@
   "files": [
     "bin/",
     "src/",
+    "browser/belowktx.wasm",
+    "browser/mesh-simplify.js",
+    "browser/tiles3d-3tz.js",
     "README.md"
   ],
   "scripts": {

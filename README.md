@@ -101,6 +101,15 @@ Repack an unpacked directory:
 belowjs-optimiser pack model_edit/
 ```
 
+Turn a high-resolution model into streaming 3D Tiles (`.3tz`), keeping full detail:
+
+```sh
+npx github:patrick-morrison/belowjs-optimiser tile model.glb
+```
+
+Or drop the model into the [browser version](https://patrick-morrison.github.io/belowjs-optimiser/)
+and choose **Export .3tz**.
+
 Inspect model stats:
 
 ```sh
