@@ -319,4 +319,30 @@ mod tests {
         assert_eq!(pbr.base_color_factor, [0.5, 1.0, 1.0, 1.0]);
         assert_eq!((pbr.metallic_factor, pbr.roughness_factor), (0.0, 0.75));
     }
+
+    #[test]
+    fn the_centre_viewers_use_is_recorded_once() {
+        // A 2 x 2 x 6 part turned 45 degrees about y, and one that is not turned. The turned one's
+        // box reaches (2 + 6) / 2 * sin 45 = 2.828 either side of x = 10.
+        let source = glb(
+            r#"{"asset":{"version":"2.0","extras":{"author":"A"}},"scene":0,"scenes":[{"nodes":[0,1]}],
+            "nodes":[{"mesh":0,"translation":[10,0,0],"rotation":[0,0.3826834323650898,0,0.9238795325112867]},{"mesh":0}],
+            "meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}],
+            "accessors":[{"componentType":5126,"type":"VEC3","count":0,"min":[-1,-1,-3],"max":[1,1,3]}]}"#,
+        );
+        let mut scene = read_glb(&source).unwrap();
+        scene.record_centre(2.0);
+        let at = |s: &Scene| -> Vec<f64> {
+            let extras = s.asset_extras.as_ref().unwrap();
+            assert_eq!(extras.get_str("author"), Some("A"));
+            extras.get_array("belowCentre").unwrap().iter().filter_map(|n| n.as_f64()).collect()
+        };
+        let x = (-1.0 + 10.0 + 8.0 / 2.0 * std::f64::consts::FRAC_1_SQRT_2) / 2.0 * 2.0;
+        assert!((at(&scene)[0] - x).abs() < 1e-9 && at(&scene)[1].abs() < 1e-9 && at(&scene)[2].abs() < 1e-9);
+        // Packing the output again keeps the first source's centre.
+        scene.viewer_centre = Some([1.0, 2.0, 3.0]);
+        let before = at(&scene);
+        scene.record_centre(1.0);
+        assert_eq!(at(&scene), before);
+    }
 }

@@ -47,9 +47,36 @@ pub struct Scene {
     /// `asset.copyright` and `asset.extras`: where model sites put the author, licence and source.
     pub asset_copyright: Option<String>,
     pub asset_extras: Option<JsonValue>,
+    /// Centre of the box a viewer draws around the file as read (see [`Scene::record_centre`]).
+    pub viewer_centre: Option<[f64; 3]>,
 }
 
 impl Scene {
+    /// Note in `asset.extras.belowCentre` where viewers centre the source model.
+    ///
+    /// three.js boxes each part of a model by its own bounds, turned by its node. On a turned
+    /// node that box is looser than the geometry, and off to one side. Baking the nodes into the
+    /// vertices tightens it, so a viewer that centres models would put source and output up to a
+    /// metre apart. A file that already has a record keeps it: that is the original source's.
+    pub fn record_centre(&mut self, scale: f64) {
+        const KEY: &str = "belowCentre";
+        let Some(centre) = self.viewer_centre else {
+            return;
+        };
+        let place = |v: [f64; 3]| JsonValue::Array(v.map(|n| JsonValue::Number(n * scale)).to_vec());
+        let extras = self.asset_extras.get_or_insert_with(|| JsonValue::Object(Vec::new()));
+        let JsonValue::Object(fields) = extras else {
+            return; // Credits in some other form are worth more than this.
+        };
+        match fields.iter_mut().find(|(key, _)| key == KEY) {
+            Some((_, kept)) => {
+                let kept_centre: Option<Vec<f64>> = kept.as_array().map(|a| a.iter().filter_map(|n| n.as_f64()).collect());
+                *kept = place(kept_centre.and_then(|v| v.try_into().ok()).unwrap_or(centre));
+            }
+            None => fields.push((KEY.to_string(), place(centre))),
+        }
+    }
+
     /// The credits as one JSON value for a tileset, whose `asset` has `extras` but no `copyright`.
     pub fn credits_json(&self) -> Option<String> {
         let extras = match (&self.asset_extras, &self.asset_copyright) {

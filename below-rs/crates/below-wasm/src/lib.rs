@@ -411,6 +411,7 @@ pub extern "C" fn bw_scene_load(glb_ptr: *mut u8, glb_len: usize) -> i32 {
                 return -1;
             }
         };
+        scene.record_centre(1.0);
 
         // Count mislabeled MIME types (magic bytes differed from declared mimeType).
         let mut fixed_mime_count = 0u32;

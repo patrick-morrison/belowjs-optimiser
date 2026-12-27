@@ -808,6 +808,8 @@ pub fn cmd_pack(
     let (mut scene, input_size) = read_glb_any(input)?;
     let read_ms = t_read0.elapsed().as_secs_f64() * 1000.0;
 
+    scene.record_centre(scale as f64);
+
     let tris_before = scene.total_triangles();
 
     if (scale - 1.0).abs() > 1e-7 {
@@ -1275,6 +1277,8 @@ pub fn cmd_tile(
     let t_read0 = Instant::now();
     let (mut scene, input_size) = read_glb_any(input)?;
     let read_ms = t_read0.elapsed().as_secs_f64() * 1000.0;
+
+    scene.record_centre(1.0);
 
     // Compute smooth area-weighted normals across the whole scene before spatial BVH splitting
     // so tile exports never show lighting seams along tile boundaries.

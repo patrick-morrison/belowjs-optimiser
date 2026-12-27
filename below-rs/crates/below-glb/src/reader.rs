@@ -317,6 +317,8 @@ pub fn read_glb_with_hooks(bytes: &[u8], hooks: &ReadHooks<'_>) -> Result<Scene,
         }
     }
 
+    let viewer_centre = viewer_centre(&root, acc_json, &mesh_instances);
+
     // 5. Collect primitive decode tasks
     let meshes_json = root.get_array("meshes").unwrap_or(&[]);
     struct PrimTask<'a> {
@@ -497,6 +499,7 @@ pub fn read_glb_with_hooks(bytes: &[u8], hooks: &ReadHooks<'_>) -> Result<Scene,
         asset_generator,
         asset_copyright,
         asset_extras,
+        viewer_centre,
     })
 }
 
@@ -591,6 +594,39 @@ fn node_local_matrix(node: &JsonValue) -> Mat4 {
         })
         .unwrap_or([1.0, 1.0, 1.0]);
     Mat4::from_trs(t, r, s)
+}
+
+/// Centre of the box three.js puts around a file: every part's own bounds from the file, turned by
+/// its node, and joined. `None` if any part comes without bounds.
+fn viewer_centre(root: &JsonValue, accessors: &[JsonValue], instances: &[(usize, Mat4)]) -> Option<[f64; 3]> {
+    let (mut low, mut high) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+    for (mesh, world) in instances {
+        for prim in root.get_array("meshes")?.get(*mesh)?.get_array("primitives")? {
+            let accessor = accessors.get(prim.get("attributes")?.get_usize("POSITION")?)?;
+            let unit = match (accessor.get_bool("normalized"), accessor.get_u32("componentType")) {
+                (Some(true), Some(5120)) => 1.0 / 127.0,
+                (Some(true), Some(5121)) => 1.0 / 255.0,
+                (Some(true), Some(5122)) => 1.0 / 32767.0,
+                (Some(true), Some(5123)) => 1.0 / 65535.0,
+                _ => 1.0,
+            };
+            let ends = [accessor.get_array("min")?, accessor.get_array("max")?];
+            for corner in 0..8usize {
+                let mut p = [0.0f64; 3];
+                for (axis, v) in p.iter_mut().enumerate() {
+                    *v = ends[corner >> axis & 1].get(axis)?.as_f64()? * unit;
+                }
+                for axis in 0..3 {
+                    let m = &world.0;
+                    let v = m[axis] * p[0] + m[4 + axis] * p[1] + m[8 + axis] * p[2] + m[12 + axis];
+                    low[axis] = low[axis].min(v);
+                    high[axis] = high[axis].max(v);
+                }
+            }
+        }
+    }
+    let centre = [0, 1, 2].map(|i| (low[i] + high[i]) / 2.0);
+    centre.iter().all(|v| v.is_finite()).then_some(centre)
 }
 
 fn traverse_node(
