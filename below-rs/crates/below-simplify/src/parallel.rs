@@ -20,7 +20,7 @@ const UNOWNED: u8 = 254;
 const SHARED: u8 = 255;
 
 /// Spatial divide-and-conquer driver.
-/// On 1T / WASM32, delegates straight to `simplify_core` with zero partitioning overhead!
+/// On WASM32, and on one thread unless the mesh is big, delegates straight to `simplify_core`.
 pub fn simplify_spatial_dc(
     positions: &[[f32; 3]],
     uvs: Option<&[[f32; 2]]>,
@@ -51,7 +51,10 @@ pub fn simplify_spatial_dc(
         let v_count = positions.len();
         let stage1_target_total = ((target_tris as f64 * 1.40) as usize).max(target_tris + 16_384);
 
-        if threads <= 1 || total_tris < 400_000 || stage1_target_total >= (total_tris * 85) / 100 {
+        // One thread gains no speed from splitting, but on a big mesh it needs far less memory:
+        // only one chunk's working data exists at a time.
+        let min_tris = if threads <= 1 { 2_000_000 } else { 400_000 };
+        if total_tris < min_tris || stage1_target_total >= (total_tris * 85) / 100 {
             return simplify_core(
                 positions,
                 uvs,
@@ -69,12 +72,12 @@ pub fn simplify_spatial_dc(
 
         // Use all available cores (up to 12) with dynamic work-stealing over smaller L2-friendly
         // slabs so fast P-cores naturally absorb extra chunks while E-cores help without straggling!
-        let num_workers = threads.min(12);
+        let num_workers = threads.clamp(1, 12);
         let k_chunks = if total_tris >= 14_000_000 && num_workers >= 6 {
             24usize
-        } else if total_tris >= 4_000_000 && num_workers >= 6 {
+        } else if total_tris >= 4_000_000 && (num_workers >= 6 || num_workers == 1) {
             16usize
-        } else if num_workers >= 4 {
+        } else if num_workers >= 4 || num_workers == 1 {
             8usize
         } else {
             4usize
