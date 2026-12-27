@@ -1,11 +1,11 @@
 {
   "name": "below-wasm",
   "version": "0.1.0",
-  "compiler": "rustc 1.88.0 (6b00bc388 2025-06-23)",
+  "compiler": "rustc 1.101.0 (4fe83d837 2026-12-22)",
   "target": "wasm32-unknown-unknown",
   "rustflags": "-C target-feature=+simd128",
-  "bytes": 680206,
+  "bytes": 626427,
   "sha256": {
-    "below.wasm": "ffaa6d3e248e81476f66e7198bb3c1965d1e5b496ff4c14a05157bf0c36f70cc"
+    "below.wasm": "b524c84b9f5df00b22d8bab9a629fb62150616601d1ef76ffd4c1b998e7315df"
   }
 }

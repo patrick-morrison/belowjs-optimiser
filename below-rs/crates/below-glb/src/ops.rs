@@ -612,7 +612,499 @@ pub fn compact_prim(prim: &mut MeshPrim) -> usize {
     removed
 }
 
+#[inline]
+fn accumulate_prim_face_normals(prim: &MeshPrim) -> Vec<[f32; 3]> {
+    let pos = &prim.positions;
+    let vc = pos.len();
+    let mut acc = vec![[0.0f32; 3]; vc];
+    for tri in prim.indices.chunks_exact(3) {
+        let i0 = tri[0] as usize;
+        let i1 = tri[1] as usize;
+        let i2 = tri[2] as usize;
+        if i0 >= vc || i1 >= vc || i2 >= vc {
+            continue;
+        }
+        let p0 = pos[i0];
+        let p1 = pos[i1];
+        let p2 = pos[i2];
+        let e1x = p1[0] as f64 - p0[0] as f64;
+        let e1y = p1[1] as f64 - p0[1] as f64;
+        let e1z = p1[2] as f64 - p0[2] as f64;
+        let e2x = p2[0] as f64 - p0[0] as f64;
+        let e2y = p2[1] as f64 - p0[1] as f64;
+        let e2z = p2[2] as f64 - p0[2] as f64;
+        let nx = (e1y * e2z - e1z * e2y) as f32;
+        let ny = (e1z * e2x - e1x * e2z) as f32;
+        let nz = (e1x * e2y - e1y * e2x) as f32;
+        if !nx.is_finite() || !ny.is_finite() || !nz.is_finite() {
+            continue;
+        }
+        acc[i0][0] += nx;
+        acc[i0][1] += ny;
+        acc[i0][2] += nz;
+        acc[i1][0] += nx;
+        acc[i1][1] += ny;
+        acc[i1][2] += nz;
+        acc[i2][0] += nx;
+        acc[i2][1] += ny;
+        acc[i2][2] += nz;
+    }
+    acc
+}
+
+#[inline]
+fn hash_pos_key(kx: u32, ky: u32, kz: u32) -> u64 {
+    let mut h = 0x517C_C1B7_2722_0A95u64;
+    h = hash_mix(h, kx);
+    h = hash_mix(h, ky);
+    h = hash_mix(h, kz);
+    hash_finish(h)
+}
+
+#[inline]
+fn normalize_f64_to_f32(ax: f64, ay: f64, az: f64) -> [f32; 3] {
+    let len_sq = ax * ax + ay * ay + az * az;
+    if len_sq > 0.0 && len_sq.is_finite() {
+        let inv = 1.0 / len_sq.sqrt();
+        let nx = (ax * inv) as f32;
+        let ny = (ay * inv) as f32;
+        let nz = (az * inv) as f32;
+        if nx.is_finite() && ny.is_finite() && nz.is_finite() {
+            return [nx, ny, nz];
+        }
+    }
+    [0.0, 1.0, 0.0]
+}
+
+/// Compute area-weighted smooth vertex normals across ALL primitives in the scene
+/// whenever any primitive has `normals: None`.
+///
+/// - Uses linearity of vector addition: accumulates local face cross products per primitive
+///   in parallel (zero hash lookups inside the triangle loop), then merges vertex sums across
+///   exact canonical positions (`-0.0 == +0.0`) via L2-cache-resident tagged hash shards.
+/// - Normalises and writes normals ONLY to primitives where `normals.is_none()`;
+///   source normals on other primitives are never modified.
+/// - Falls back to `[0.0, 1.0, 0.0]` where the accumulated sum is zero or non-finite.
+pub fn ensure_normals(scene: &mut Scene) {
+    if !scene.primitives.iter().any(|p| p.normals.is_none()) {
+        return;
+    }
+
+    let total_verts: usize = scene.primitives.iter().map(|p| p.positions.len()).sum();
+    if total_verts == 0 {
+        for p in &mut scene.primitives {
+            if p.normals.is_none() {
+                p.normals = Some(Vec::new());
+            }
+        }
+        return;
+    }
+
+    // Step 1: Accumulate area-weighted face cross products locally per primitive.
+    // On native multi-core, primitives run in parallel with zero contention.
+    let local_accs: Vec<Vec<[f32; 3]>> = {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if scene.primitives.len() >= 2 && total_verts >= 65_536 {
+                std::thread::scope(|s| {
+                    let handles: Vec<_> = scene
+                        .primitives
+                        .iter()
+                        .map(|p| s.spawn(|| accumulate_prim_face_normals(p)))
+                        .collect();
+                    handles.into_iter().map(|h| h.join().unwrap()).collect()
+                })
+            } else {
+                scene.primitives.iter().map(accumulate_prim_face_normals).collect()
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            scene.primitives.iter().map(accumulate_prim_face_normals).collect()
+        }
+    };
+
+    // Step 2: Merge vertex sums across exact canonical positions (kx, ky, kz).
+    #[cfg(not(target_arch = "wasm32"))]
+    if total_verts >= 131_072 {
+        ensure_normals_sharded_parallel(scene, &local_accs, total_verts);
+        return;
+    }
+
+    ensure_normals_single_table(scene, &local_accs, total_verts);
+}
+
+fn ensure_normals_single_table(scene: &mut Scene, local_accs: &[Vec<[f32; 3]>], total_verts: usize) {
+    let cap = (total_verts.saturating_mul(2)).next_power_of_two().max(16);
+    let mask = cap - 1;
+    let mut unique_keys: Vec<[u32; 3]> = Vec::with_capacity(total_verts);
+    let mut unique_acc: Vec<[f64; 3]> = Vec::with_capacity(total_verts);
+    let mut prim_uids: Vec<Vec<u32>> = Vec::with_capacity(scene.primitives.len());
+
+    if total_verts < (1 << 24) {
+        // Fast path (<16.7M verts): pack `(tag8 << 24) | (uid + 1)` in zero-init Vec<u32>.
+        let mut table: Vec<u32> = vec![0; cap];
+        for (prim, lacc) in scene.primitives.iter().zip(local_accs.iter()) {
+            let need_uids = prim.normals.is_none();
+            let mut uids = if need_uids {
+                Vec::with_capacity(prim.positions.len())
+            } else {
+                Vec::new()
+            };
+            for (vi, &p) in prim.positions.iter().enumerate() {
+                let kx = canon_f32_bits(p[0]);
+                let ky = canon_f32_bits(p[1]);
+                let kz = canon_f32_bits(p[2]);
+                let hfin = hash_pos_key(kx, ky, kz);
+                let tag = ((hfin >> 56) as u32) << 24;
+                let a = lacc[vi];
+                let mut slot = (hfin as usize) & mask;
+                loop {
+                    let entry = table[slot];
+                    if entry == 0 {
+                        let uid = unique_keys.len() as u32;
+                        table[slot] = tag | (uid + 1);
+                        unique_keys.push([kx, ky, kz]);
+                        unique_acc.push([a[0] as f64, a[1] as f64, a[2] as f64]);
+                        if need_uids {
+                            uids.push(uid);
+                        }
+                        break;
+                    }
+                    if (entry & 0xFF00_0000) == tag {
+                        let uid = (entry & 0x00FF_FFFF) - 1;
+                        let uk = unique_keys[uid as usize];
+                        if uk[0] == kx && uk[1] == ky && uk[2] == kz {
+                            let dst = &mut unique_acc[uid as usize];
+                            dst[0] += a[0] as f64;
+                            dst[1] += a[1] as f64;
+                            dst[2] += a[2] as f64;
+                            if need_uids {
+                                uids.push(uid);
+                            }
+                            break;
+                        }
+                    }
+                    slot = (slot + 1) & mask;
+                }
+            }
+            prim_uids.push(uids);
+        }
+    } else {
+        let mut table: Vec<u32> = vec![0; cap];
+        for (prim, lacc) in scene.primitives.iter().zip(local_accs.iter()) {
+            let need_uids = prim.normals.is_none();
+            let mut uids = if need_uids {
+                Vec::with_capacity(prim.positions.len())
+            } else {
+                Vec::new()
+            };
+            for (vi, &p) in prim.positions.iter().enumerate() {
+                let kx = canon_f32_bits(p[0]);
+                let ky = canon_f32_bits(p[1]);
+                let kz = canon_f32_bits(p[2]);
+                let hfin = hash_pos_key(kx, ky, kz);
+                let a = lacc[vi];
+                let mut slot = (hfin as usize) & mask;
+                loop {
+                    let entry = table[slot];
+                    if entry == 0 {
+                        let uid = unique_keys.len() as u32;
+                        table[slot] = uid + 1;
+                        unique_keys.push([kx, ky, kz]);
+                        unique_acc.push([a[0] as f64, a[1] as f64, a[2] as f64]);
+                        if need_uids {
+                            uids.push(uid);
+                        }
+                        break;
+                    }
+                    let uid = entry - 1;
+                    let uk = unique_keys[uid as usize];
+                    if uk[0] == kx && uk[1] == ky && uk[2] == kz {
+                        let dst = &mut unique_acc[uid as usize];
+                        dst[0] += a[0] as f64;
+                        dst[1] += a[1] as f64;
+                        dst[2] += a[2] as f64;
+                        if need_uids {
+                            uids.push(uid);
+                        }
+                        break;
+                    }
+                    slot = (slot + 1) & mask;
+                }
+            }
+            prim_uids.push(uids);
+        }
+    }
+
+    drop(unique_keys);
+    let unit: Vec<[f32; 3]> = unique_acc
+        .iter()
+        .map(|a| normalize_f64_to_f32(a[0], a[1], a[2]))
+        .collect();
+    drop(unique_acc);
+
+    for (prim, uids) in scene.primitives.iter_mut().zip(prim_uids.into_iter()) {
+        if prim.normals.is_none() {
+            let mut out = Vec::with_capacity(uids.len());
+            for u in uids {
+                out.push(unit[u as usize]);
+            }
+            prim.normals = Some(out);
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn ensure_normals_sharded_parallel(
+    scene: &mut Scene,
+    local_accs: &[Vec<[f32; 3]>],
+    total_verts: usize,
+) {
+    const SHARDS: usize = 64;
+    const SHARD_SHIFT: u32 = 58; // top 6 bits of hash -> 64 independent L2-resident shards
+
+    #[derive(Clone, Copy)]
+    struct ShardVert {
+        kx: u32,
+        ky: u32,
+        kz: u32,
+        hash_lo: u32,
+        ax: f32,
+        ay: f32,
+        az: f32,
+        /// `u32::MAX` when this vertex belongs to a primitive that already has source normals
+        /// (still contributes face normals, never overwritten).
+        dst_global: u32,
+    }
+
+    // Build flat destination offset per primitive for primitives lacking normals.
+    let mut prim_dst_base: Vec<u32> = Vec::with_capacity(scene.primitives.len());
+    let mut need_total = 0usize;
+    for prim in &scene.primitives {
+        if prim.normals.is_none() {
+            prim_dst_base.push(need_total as u32);
+            need_total += prim.positions.len();
+        } else {
+            prim_dst_base.push(u32::MAX);
+        }
+    }
+
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(12)
+        .max(1);
+
+    // Flatten `(prim_idx, vert_idx)` ranges into `threads` balanced work chunks for parallel scatter.
+    let mut prim_prefix: Vec<usize> = Vec::with_capacity(scene.primitives.len() + 1);
+    prim_prefix.push(0);
+    for p in &scene.primitives {
+        prim_prefix.push(prim_prefix.last().unwrap() + p.positions.len());
+    }
+
+    // Step 2a: Parallel hash & shard-bucket per thread (zero locks, deterministic order!).
+    let chunk_size = (total_verts + threads - 1) / threads;
+    let per_thread_shards: Vec<Vec<Vec<ShardVert>>> = std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(threads);
+        for tid in 0..threads {
+            let start = tid * chunk_size;
+            let end = (start + chunk_size).min(total_verts);
+            let prims = &scene.primitives;
+            let laccs = local_accs;
+            let prefix = &prim_prefix;
+            let dst_base = &prim_dst_base;
+            handles.push(s.spawn(move || {
+                let est = ((end.saturating_sub(start)) / SHARDS) + 16;
+                let mut buckets: Vec<Vec<ShardVert>> =
+                    (0..SHARDS).map(|_| Vec::with_capacity(est)).collect();
+                if start >= end {
+                    return buckets;
+                }
+                // Locate starting primitive via binary search.
+                let mut pi = match prefix.binary_search(&start) {
+                    Ok(i) => i,
+                    Err(i) => i - 1,
+                };
+                let mut g = start;
+                while g < end && pi < prims.len() {
+                    let p_start = prefix[pi];
+                    let p_end = prefix[pi + 1];
+                    let v0 = g - p_start;
+                    let v1 = end.min(p_end) - p_start;
+                    let pos = &prims[pi].positions;
+                    let lacc = &laccs[pi];
+                    let base = dst_base[pi];
+                    for vi in v0..v1 {
+                        let p = pos[vi];
+                        let kx = canon_f32_bits(p[0]);
+                        let ky = canon_f32_bits(p[1]);
+                        let kz = canon_f32_bits(p[2]);
+                        let hfin = hash_pos_key(kx, ky, kz);
+                        let shard = (hfin >> SHARD_SHIFT) as usize;
+                        let a = lacc[vi];
+                        let dst_global = if base == u32::MAX {
+                            u32::MAX
+                        } else {
+                            base + vi as u32
+                        };
+                        buckets[shard].push(ShardVert {
+                            kx,
+                            ky,
+                            kz,
+                            hash_lo: hfin as u32,
+                            ax: a[0],
+                            ay: a[1],
+                            az: a[2],
+                            dst_global,
+                        });
+                    }
+                    g += v1 - v0;
+                    pi += 1;
+                }
+                buckets
+            }));
+        }
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+
+    // Step 2b: Parallel L2-resident dedup + accumulate + normalise across all 64 shards!
+    let mut flat_out: Vec<[f32; 3]> = vec![[0.0, 1.0, 0.0]; need_total];
+    // Safe concurrent scatter: every `dst_global != u32::MAX` appears in EXACTLY ONE shard once!
+    let out_addr = flat_out.as_mut_ptr() as usize;
+    let next_shard = std::sync::atomic::AtomicUsize::new(0);
+
+    std::thread::scope(|s| {
+        for _ in 0..threads {
+            let pts = &per_thread_shards;
+            let ns = &next_shard;
+            s.spawn(move || {
+                let mut table: Vec<u32> = Vec::new();
+                let mut ukeys: Vec<[u32; 3]> = Vec::new();
+                let mut uacc: Vec<[f64; 3]> = Vec::new();
+                let mut dst_pairs: Vec<(u32, u32)> = Vec::new();
+                loop {
+                    let sh = ns.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if sh >= SHARDS {
+                        break;
+                    }
+                    let count: usize = pts.iter().map(|tb| tb[sh].len()).sum();
+                    if count == 0 {
+                        continue;
+                    }
+                    let cap = (count.saturating_mul(2)).next_power_of_two().max(16);
+                    let mask = cap - 1;
+                    table.clear();
+                    table.resize(cap, 0);
+                    ukeys.clear();
+                    ukeys.reserve(count);
+                    uacc.clear();
+                    uacc.reserve(count);
+                    dst_pairs.clear();
+                    dst_pairs.reserve(count);
+
+                    let use_tag = count < (1 << 24);
+                    for tb in pts {
+                        for sv in &tb[sh] {
+                            let h = sv.hash_lo;
+                            let mut slot = (h as usize) & mask;
+                            if use_tag {
+                                let tag = (h >> 24) << 24;
+                                loop {
+                                    let entry = table[slot];
+                                    if entry == 0 {
+                                        let uid = ukeys.len() as u32;
+                                        table[slot] = tag | (uid + 1);
+                                        ukeys.push([sv.kx, sv.ky, sv.kz]);
+                                        uacc.push([sv.ax as f64, sv.ay as f64, sv.az as f64]);
+                                        if sv.dst_global != u32::MAX {
+                                            dst_pairs.push((sv.dst_global, uid));
+                                        }
+                                        break;
+                                    }
+                                    if (entry & 0xFF00_0000) == tag {
+                                        let uid = (entry & 0x00FF_FFFF) - 1;
+                                        let uk = ukeys[uid as usize];
+                                        if uk[0] == sv.kx && uk[1] == sv.ky && uk[2] == sv.kz {
+                                            let dst = &mut uacc[uid as usize];
+                                            dst[0] += sv.ax as f64;
+                                            dst[1] += sv.ay as f64;
+                                            dst[2] += sv.az as f64;
+                                            if sv.dst_global != u32::MAX {
+                                                dst_pairs.push((sv.dst_global, uid));
+                                            }
+                                            break;
+                                        }
+                                    }
+                                    slot = (slot + 1) & mask;
+                                }
+                            } else {
+                                loop {
+                                    let entry = table[slot];
+                                    if entry == 0 {
+                                        let uid = ukeys.len() as u32;
+                                        table[slot] = uid + 1;
+                                        ukeys.push([sv.kx, sv.ky, sv.kz]);
+                                        uacc.push([sv.ax as f64, sv.ay as f64, sv.az as f64]);
+                                        if sv.dst_global != u32::MAX {
+                                            dst_pairs.push((sv.dst_global, uid));
+                                        }
+                                        break;
+                                    }
+                                    let uid = entry - 1;
+                                    let uk = ukeys[uid as usize];
+                                    if uk[0] == sv.kx && uk[1] == sv.ky && uk[2] == sv.kz {
+                                        let dst = &mut uacc[uid as usize];
+                                        dst[0] += sv.ax as f64;
+                                        dst[1] += sv.ay as f64;
+                                        dst[2] += sv.az as f64;
+                                        if sv.dst_global != u32::MAX {
+                                            dst_pairs.push((sv.dst_global, uid));
+                                        }
+                                        break;
+                                    }
+                                    slot = (slot + 1) & mask;
+                                }
+                            }
+                        }
+                    }
+
+                    // Normalise shard unique normals in-place in L2 cache and scatter to flat_out.
+                    let unit: Vec<[f32; 3]> = uacc
+                        .iter()
+                        .map(|a| normalize_f64_to_f32(a[0], a[1], a[2]))
+                        .collect();
+                    let out_ptr = out_addr as *mut [f32; 3];
+                    for &(dst_idx, uid) in &dst_pairs {
+                        unsafe {
+                            *out_ptr.add(dst_idx as usize) = unit[uid as usize];
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    drop(per_thread_shards);
+
+    // Slice flat_out into primitives lacking normals.
+    let mut offset = 0usize;
+    for prim in &mut scene.primitives {
+        if prim.normals.is_none() {
+            let len = prim.positions.len();
+            prim.normals = Some(flat_out[offset..offset + len].to_vec());
+            offset += len;
+        }
+    }
+}
+
 impl Scene {
+    /// Compute area-weighted smooth vertex normals across all primitives for any primitive
+    /// missing `normals`, without overwriting existing source normals.
+    pub fn ensure_normals(&mut self) {
+        ensure_normals(self);
+    }
+
     /// Merge primitives sharing the same material into one primitive per material.
     pub fn join_by_material(&mut self) {
         join_by_material(self);

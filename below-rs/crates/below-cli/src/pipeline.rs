@@ -1265,8 +1265,12 @@ pub fn cmd_tile(
     });
 
     let t_read0 = Instant::now();
-    let (scene, input_size) = read_glb_any(input)?;
+    let (mut scene, input_size) = read_glb_any(input)?;
     let read_ms = t_read0.elapsed().as_secs_f64() * 1000.0;
+
+    // Compute smooth area-weighted normals across the whole scene before spatial BVH splitting
+    // so tile exports never show lighting seams along tile boundaries.
+    scene.ensure_normals();
 
     let srgb_flags = image_srgb_flags(&scene);
 
@@ -1850,4 +1854,107 @@ pub fn cmd_untile(
         untiled.merge_ms
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use below_3tz::FileArchiveReader;
+    use below_glb::{parse_glb_chunks, parse_json, write_glb};
+
+    #[test]
+    fn test_cmd_tile_generates_normals_for_all_codecs_leaves_and_parents() {
+        let mut scene = Scene::default();
+        scene.materials.push(Material { name: Some("m0".into()), ..Default::default() });
+        scene.materials.push(Material { name: Some("m1".into()), ..Default::default() });
+        let n = 16usize;
+        let half = 8usize;
+        for p in 0..2usize {
+            let x0 = p * half;
+            let x1 = x0 + half;
+            let w = half + 1;
+            let mut positions = Vec::new();
+            let mut indices = Vec::new();
+            for z in 0..=n {
+                for x in x0..=x1 {
+                    let xf = x as f32;
+                    let zf = z as f32;
+                    let yf = (xf * 0.25).sin() * 1.5 + (zf * 0.25).cos() * 0.8;
+                    positions.push([xf, yf, zf]);
+                }
+            }
+            for z in 0..n {
+                for x in 0..half {
+                    let a = (z * w + x) as u32;
+                    let b = a + 1;
+                    let c = a + w as u32;
+                    let d = c + 1;
+                    indices.extend_from_slice(&[a, c, b, b, c, d]);
+                }
+            }
+            scene.primitives.push(MeshPrim {
+                positions,
+                normals: None,
+                uvs: None,
+                colors: None,
+                indices,
+                material_idx: p,
+            });
+        }
+
+        let dir = std::env::temp_dir().join(format!("below-cli-normals-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let in_glb = dir.join("no_normals.glb");
+        std::fs::write(&in_glb, write_glb(&scene).unwrap()).unwrap();
+
+        for &(codec, label) in &[
+            (TileCodec::Meshopt, "meshopt"),
+            (TileCodec::Quantized, "quantized"),
+            (TileCodec::Draco, "draco"),
+        ] {
+            let out_3tz = dir.join(format!("out_{label}.3tz"));
+            cmd_tile(
+                &in_glb,
+                Some(out_3tz.clone()),
+                codec,
+                DracoPreset::Balanced,
+                100,
+                4,
+                TextureMode::External,
+                false,
+                64,
+                2,
+            )
+            .unwrap_or_else(|e| panic!("cmd_tile {label} failed: {e}"));
+
+            let reader = FileArchiveReader::open(&out_3tz).unwrap();
+            let mut glb_names: Vec<String> = reader
+                .dir
+                .entries
+                .keys()
+                .filter(|p| p.ends_with(".glb"))
+                .cloned()
+                .collect();
+            glb_names.sort();
+            assert!(glb_names.len() >= 5, "{label}: expected parent + leaf tiles, got {}", glb_names.len());
+            assert!(glb_names.iter().any(|n| n == "r.glb"), "{label}: missing root parent tile");
+
+            for name in &glb_names {
+                let bytes = reader.read_entry(name).unwrap();
+                let chunks = parse_glb_chunks(&bytes).unwrap();
+                let root = parse_json(chunks.json).unwrap();
+                let meshes = root.get("meshes").and_then(|v| v.as_array()).unwrap();
+                for m in meshes {
+                    for prim in m.get("primitives").and_then(|v| v.as_array()).unwrap() {
+                        let attrs = prim.get("attributes").and_then(|v| v.as_object()).unwrap();
+                        assert!(
+                            attrs.iter().any(|(k, _)| k == "NORMAL"),
+                            "{label}: tile {name} missing NORMAL"
+                        );
+                    }
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

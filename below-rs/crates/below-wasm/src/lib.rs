@@ -855,6 +855,9 @@ pub extern "C" fn bw_scene_build_3tz(
             return -1;
         };
 
+        // Compute smooth area-weighted normals across the full scene before spatial BVH split.
+        scene.ensure_normals();
+
         reconcile_scene_images(scene, src_textures);
         let meta = build_tile_meta_from_scene(scene, src_textures, tex_mode, false);
 
@@ -990,6 +993,9 @@ pub extern "C" fn bw_tile_plan_3tz(
             set_error(&mut st, "bw_tile_plan_3tz: scene has 0 triangles");
             return -1;
         }
+
+        // Compute smooth area-weighted normals across the full scene before spatial BVH split.
+        scene.ensure_normals();
 
         if tex_mode == TextureMode::Embedded {
             reconcile_scene_images(scene, src_textures);
@@ -1559,4 +1565,143 @@ pub extern "C" fn bw_tile_pack_3tz(codec: u32, texture_mode: u32) -> i32 {
         }
         0
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use below_3tz::MemoryArchiveReader;
+    use below_glb::{parse_glb_chunks, parse_json, write_glb, Material, MeshPrim, Scene};
+
+    fn make_curved_no_normal_glb() -> Vec<u8> {
+        // 16x16 curved surface split into 2 primitives sharing edge x=8, NO normals.
+        let mut scene = Scene::default();
+        scene.materials.push(Material { name: Some("m0".into()), ..Default::default() });
+        scene.materials.push(Material { name: Some("m1".into()), ..Default::default() });
+        let n = 16usize;
+        let half = 8usize;
+        for p in 0..2usize {
+            let x0 = p * half;
+            let x1 = x0 + half;
+            let w = half + 1;
+            let mut positions = Vec::new();
+            let mut uvs = Vec::new();
+            let mut indices = Vec::new();
+            for z in 0..=n {
+                for x in x0..=x1 {
+                    let xf = x as f32;
+                    let zf = z as f32;
+                    let yf = (xf * 0.25).sin() * 1.5 + (zf * 0.25).cos() * 0.8;
+                    positions.push([xf, yf, if p == 1 && z == 0 { -0.0 } else { zf }]);
+                    uvs.push([xf / n as f32, zf / n as f32]);
+                }
+            }
+            for z in 0..n {
+                for x in 0..half {
+                    let a = (z * w + x) as u32;
+                    let b = a + 1;
+                    let c = a + w as u32;
+                    let d = c + 1;
+                    indices.extend_from_slice(&[a, c, b, b, c, d]);
+                }
+            }
+            scene.primitives.push(MeshPrim {
+                positions,
+                normals: None,
+                uvs: Some(uvs),
+                colors: None,
+                indices,
+                material_idx: p,
+            });
+        }
+        write_glb(&scene).expect("write test GLB")
+    }
+
+    fn alloc_copy(bytes: &[u8]) -> *mut u8 {
+        let ptr = bw_alloc(bytes.len());
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
+        }
+        ptr
+    }
+
+    fn read_out_bytes() -> Vec<u8> {
+        let ptr = bw_out_ptr();
+        let len = bw_out_len();
+        unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec()
+    }
+
+    fn glb_has_normal_every_prim(glb: &[u8]) -> bool {
+        let chunks = parse_glb_chunks(glb).expect("valid GLB chunks");
+        let root = parse_json(chunks.json).expect("valid GLB JSON");
+        let meshes = root.get("meshes").and_then(|v| v.as_array()).expect("meshes");
+        assert!(!meshes.is_empty());
+        for m in meshes {
+            let prims = m.get("primitives").and_then(|v| v.as_array()).expect("prims");
+            assert!(!prims.is_empty());
+            for p in prims {
+                let attrs = p.get("attributes").and_then(|v| v.as_object()).expect("attrs");
+                if !attrs.iter().any(|(k, _)| k == "NORMAL") {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    #[test]
+    fn test_tile_codecs_all_have_normals_leaves_and_parents() {
+        let src_glb = make_curved_no_normal_glb();
+
+        // First verify single-GLB export does NOT invent normals when source has none.
+        let p = alloc_copy(&src_glb);
+        assert_eq!(bw_scene_load(p, src_glb.len()), 0);
+        assert_eq!(bw_scene_export_glb(0), 0); // DracoSeq20
+        let single_out = read_out_bytes();
+        assert!(!glb_has_normal_every_prim(&single_out), "single-GLB export must leave normals absent");
+        bw_scene_free();
+
+        // Now verify tile exports via bw_scene_build_3tz for meshopt (1), quantized (2), and draco (3).
+        for &(codec_code, label) in &[(1u32, "meshopt"), (2u32, "quantized"), (3u32, "draco")] {
+            let ptr = alloc_copy(&src_glb);
+            assert_eq!(bw_scene_load(ptr, src_glb.len()), 0, "{label}: load failed");
+            // max_leaf_tris = 100 on 512 tris forces multiple leaf tiles + parent root tile!
+            assert_eq!(bw_scene_build_3tz(codec_code, 100, 4, 0), 0, "{label}: build_3tz failed");
+            let archive = read_out_bytes();
+            let tile_count = bw_last_stat(5) as usize;
+            let leaf_count = bw_last_stat(7) as usize;
+            assert!(
+                tile_count > leaf_count && leaf_count >= 2,
+                "{label}: expected both parent and leaf tiles (tiles={tile_count}, leaves={leaf_count})"
+            );
+
+            let reader = MemoryArchiveReader::open(&archive).expect("parse 3tz");
+            let mut checked_tiles = 0usize;
+            for path in reader.dir.entries.keys() {
+                if !path.ends_with(".glb") {
+                    continue;
+                }
+                checked_tiles += 1;
+                let tile_glb = reader.read_slice(path).expect("read tile slice");
+                assert!(
+                    glb_has_normal_every_prim(tile_glb),
+                    "{label}: tile {} missing NORMAL attribute",
+                    path
+                );
+            }
+            assert_eq!(checked_tiles, tile_count, "{label}: checked every tile");
+            bw_scene_free();
+        }
+
+        // Also verify parallel worker plan path (bw_tile_plan_3tz) populates normals on the scene!
+        let ptr = alloc_copy(&src_glb);
+        assert_eq!(bw_scene_load(ptr, src_glb.len()), 0);
+        assert_eq!(bw_tile_plan_3tz(100, 4, 0, 0), 0);
+        STATE.with(|cell| {
+            let st = cell.borrow();
+            let scene = st.scene.as_ref().unwrap();
+            assert!(scene.primitives.iter().all(|p| p.normals.is_some()), "bw_tile_plan_3tz must populate normals");
+        });
+        bw_scene_free();
+    }
 }

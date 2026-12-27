@@ -484,6 +484,100 @@ test('buildTileset3tz parallel DAG scheduler (encodeTileFn + concurrency) matche
     assert.equal(mCheck.leafTrianglesTotal, totalTris);
 });
 
+test('buildTileset3tz computes seamless normals across shared edges when source lacks NORMAL and preserves existing normals', async () => {
+    const io = await createNodeIO();
+    const deps = { Document, io, MeshoptSimplifier, draco, KHRDracoMeshCompression, compactPrimitive, prune, KHRTextureBasisu };
+
+    // Build a 16x16 curved two-primitive mesh WITHOUT normals, sharing a seam along x=8 (with -0.0 on prim1).
+    const doc = new Document();
+    const buf = doc.createBuffer();
+    const scene = doc.createScene('scene');
+    const mesh = doc.createMesh('mesh');
+    const N = 16;
+    const half = 8;
+    for (let p = 0; p < 2; p++) {
+        const mat = doc.createMaterial(`mat_${p}`);
+        const pos = [];
+        const uv = [];
+        const idx = [];
+        const xStart = p * half;
+        const xEnd = xStart + half;
+        const w = half + 1;
+        for (let z = 0; z <= N; z++) {
+            for (let x = xStart; x <= xEnd; x++) {
+                const px = (p === 1 && x === xStart && z === 0) ? -0.0 + x : x;
+                const py = Math.sin(x * 0.25) * 1.5 + Math.cos(z * 0.25) * 0.8;
+                const pz = (p === 1 && z === 0) ? -0.0 : z;
+                pos.push(px, py, pz);
+                uv.push(x / N, z / N);
+            }
+        }
+        for (let z = 0; z < N; z++) {
+            for (let x = 0; x < half; x++) {
+                const a = z * w + x;
+                const b = a + 1;
+                const c = a + w;
+                const d = c + 1;
+                idx.push(a, c, b, b, c, d);
+            }
+        }
+        const prim = doc.createPrimitive()
+            .setMaterial(mat)
+            .setAttribute('POSITION', doc.createAccessor().setType('VEC3').setArray(new Float32Array(pos)).setBuffer(buf))
+            .setAttribute('TEXCOORD_0', doc.createAccessor().setType('VEC2').setArray(new Float32Array(uv)).setBuffer(buf))
+            .setIndices(doc.createAccessor().setType('SCALAR').setArray(new Uint32Array(idx)).setBuffer(buf));
+        mesh.addPrimitive(prim);
+    }
+    scene.addChild(doc.createNode('root').setMesh(mesh));
+
+    // Tile small enough to create both leaf AND parent tiles (512 tris, maxLeafTriangles=100).
+    const res = await buildTileset3tz(doc, deps, {
+        maxLeafTriangles: 100,
+        branchFactor: 4,
+        textureMode: 'external',
+    });
+    assert.ok(res.stats.internalCount >= 1 && res.stats.leafCount >= 2, 'must generate both leaf and parent tiles');
+
+    const parsed = parse3tzArchive(res.archive);
+    let tileCount = 0;
+    for (const [uri, rec] of parsed.entries) {
+        if (!uri.endsWith('.glb')) continue;
+        tileCount++;
+        const glb = res.archive.subarray(rec.dataOffset, rec.dataOffset + rec.compressedSize);
+        const tileDoc = await io.readBinary(glb.slice());
+        const prims = tileDoc.getRoot().listMeshes().flatMap((m) => m.listPrimitives());
+        assert.ok(prims.length > 0, `tile ${uri} must have primitives`);
+        for (const prim of prims) {
+            const nrm = prim.getAttribute('NORMAL');
+            assert.ok(nrm && nrm.getCount() === prim.getAttribute('POSITION').getCount(), `tile ${uri} missing NORMAL`);
+            const arr = nrm.getArray();
+            for (let i = 0; i < arr.length; i += 3) {
+                const len = Math.hypot(arr[i], arr[i + 1], arr[i + 2]);
+                assert.ok(Number.isFinite(len) && Math.abs(len - 1) < 0.05, `invalid normal length ${len} in ${uri}`);
+            }
+        }
+    }
+    assert.equal(tileCount, res.stats.tileCount);
+
+    // Also verify existing source normals are preserved untouched!
+    const docKeep = new Document();
+    const bufKeep = docKeep.createBuffer();
+    const customN = new Float32Array([0, 0, 1, 0, 0, 1, 0, 0, 1]);
+    const pKeep = docKeep.createPrimitive()
+        .setAttribute('POSITION', docKeep.createAccessor().setType('VEC3').setArray(new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0])).setBuffer(bufKeep))
+        .setAttribute('NORMAL', docKeep.createAccessor().setType('VEC3').setArray(customN).setBuffer(bufKeep))
+        .setIndices(docKeep.createAccessor().setType('SCALAR').setArray(new Uint16Array([0, 1, 2])).setBuffer(bufKeep));
+    docKeep.createScene('s').addChild(docKeep.createNode('n').setMesh(docKeep.createMesh('m').addPrimitive(pKeep)));
+    const keepRes = await buildTileset3tz(docKeep, deps, { maxLeafTriangles: 100, dracoOptions: { ...DEFAULT_DRACO_OPTIONS, quantizeNormal: 20 } });
+    const parsedKeep = parse3tzArchive(keepRes.archive);
+    const rootRec = parsedKeep.entries.get('r.glb');
+    const rootDoc = await io.readBinary(keepRes.archive.subarray(rootRec.dataOffset, rootRec.dataOffset + rootRec.compressedSize).slice());
+    const outN = rootDoc.getRoot().listMeshes()[0].listPrimitives()[0].getAttribute('NORMAL').getArray();
+    for (let i = 0; i < 9; i += 3) {
+        assert.ok(Math.abs(outN[i] - 0) < 1e-3 && Math.abs(outN[i + 1] - 0) < 1e-3 && Math.abs(outN[i + 2] - 1) < 1e-3);
+    }
+});
+
 // ---------------------------------------------------------------------------
 // Real photogrammetry model benchmarks & verification
 // ---------------------------------------------------------------------------

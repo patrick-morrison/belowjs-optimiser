@@ -12,7 +12,7 @@ pub mod writer;
 pub use json::{parse_json, JsonError, JsonValue};
 pub use math::Mat4;
 pub use ops::{
-    compact_prim, join_by_material, join_primitives_by_material, weld_exact,
+    compact_prim, ensure_normals, join_by_material, join_primitives_by_material, weld_exact,
     weld_positions_tolerance, weld_tolerance,
 };
 pub use reader::{
@@ -153,5 +153,110 @@ mod tests {
         assert_eq!(removed, 2);
         assert_eq!(prim.positions.len(), 3);
         assert_eq!(prim.indices, vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn test_ensure_normals_shared_edge_and_neg_zero() {
+        // Two primitives sharing edge (0,0,0) -> (0,0,1), tilted at different angles & areas:
+        // Prim 0: horizontal right triangle in XZ plane (y=0), normal (0, 1, 0), 2*area = 1.0
+        // Prim 1: vertical right triangle in YZ plane (x=0), normal (1, 0, 0), 2*area = 2.0
+        // Shared edge vertices use -0.0 in Prim 1 to verify -0.0 == +0.0 matching.
+        let mut scene = Scene::default();
+        scene.materials.push(Material::default());
+        scene.materials.push(Material::default());
+
+        let p0 = MeshPrim {
+            positions: vec![[0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]],
+            normals: None,
+            uvs: None,
+            colors: None,
+            indices: vec![0, 1, 2],
+            material_idx: 0,
+        };
+        let p1 = MeshPrim {
+            positions: vec![[-0.0, -0.0, -0.0], [-0.0, 2.0, -0.0], [-0.0, -0.0, 1.0]],
+            normals: None,
+            uvs: None,
+            colors: None,
+            indices: vec![0, 1, 2],
+            material_idx: 1,
+        };
+        scene.primitives.push(p0);
+        scene.primitives.push(p1);
+
+        scene.ensure_normals();
+
+        let n0 = scene.primitives[0].normals.as_ref().expect("prim 0 normals");
+        let n1 = scene.primitives[1].normals.as_ref().expect("prim 1 normals");
+        assert_eq!(n0.len(), 3);
+        assert_eq!(n1.len(), 3);
+
+        // Shared edge vertices: p0[0] == p1[0] == (0,0,0) and p0[1] == p1[2] == (0,0,1).
+        // Area-weighted sum = (0, 1, 0) + (2, 0, 0) = (2, 1, 0) -> unit (2/sqrt(5), 1/sqrt(5), 0).
+        let inv = 1.0f32 / 5.0f32.sqrt();
+        let expected_shared = [2.0 * inv, 1.0 * inv, 0.0];
+        assert_eq!(n0[0], n1[0], "shared vertex (0,0,0) must have identical normal across prims");
+        assert_eq!(n0[1], n1[2], "shared vertex (0,0,1) must have identical normal across prims");
+        for c in 0..3 {
+            assert!((n0[0][c] - expected_shared[c]).abs() < 1e-6);
+            assert!((n0[1][c] - expected_shared[c]).abs() < 1e-6);
+        }
+        // Unshared vertices keep pure face normals.
+        assert_eq!(n0[2], [0.0, 1.0, 0.0]);
+        assert_eq!(n1[1], [1.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn test_ensure_normals_preserves_existing_and_zero_fallback() {
+        let mut scene = Scene::default();
+        scene.materials.push(Material::default());
+        scene.materials.push(Material::default());
+
+        // Prim 0 already has explicit source normals (intentionally unusual values to prove untouched).
+        let custom = vec![[0.25, -0.5, 0.75], [-0.1, 0.2, -0.3], [0.6, 0.8, 0.0]];
+        let p0 = MeshPrim {
+            positions: vec![[0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]],
+            normals: Some(custom.clone()),
+            uvs: None,
+            colors: None,
+            indices: vec![0, 1, 2],
+            material_idx: 0,
+        };
+        // Prim 1 has no normals: shares edge with Prim 0 AND contains a degenerate zero-area triangle.
+        let p1 = MeshPrim {
+            positions: vec![
+                [0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [0.0, 0.0, 1.0],
+                // Degenerate collinear triangle
+                [5.0, 5.0, 5.0],
+                [6.0, 5.0, 5.0],
+                [7.0, 5.0, 5.0],
+            ],
+            normals: None,
+            uvs: None,
+            colors: None,
+            indices: vec![0, 1, 2, 3, 4, 5],
+            material_idx: 1,
+        };
+        scene.primitives.push(p0);
+        scene.primitives.push(p1);
+
+        scene.ensure_normals();
+
+        // Source normals on Prim 0 must be completely unchanged.
+        assert_eq!(scene.primitives[0].normals.as_ref().unwrap(), &custom);
+
+        // Prim 1 shared vertices got smooth normals blending Prim 0 (0,1,0) + Prim 1 (1,0,0) = (1,1,0)/sqrt(2).
+        let n1 = scene.primitives[1].normals.as_ref().expect("prim 1 normals");
+        let s = std::f32::consts::FRAC_1_SQRT_2;
+        assert!((n1[0][0] - s).abs() < 1e-6 && (n1[0][1] - s).abs() < 1e-6 && n1[0][2].abs() < 1e-6);
+        assert!((n1[2][0] - s).abs() < 1e-6 && (n1[2][1] - s).abs() < 1e-6 && n1[2][2].abs() < 1e-6);
+
+        // Zero-area triangle falls back cleanly to [0, 1, 0] with zero NaNs.
+        for i in 3..6 {
+            assert_eq!(n1[i], [0.0, 1.0, 0.0]);
+            assert!(n1[i].iter().all(|v| v.is_finite()));
+        }
     }
 }

@@ -2774,6 +2774,148 @@ export function createTileWorkerPool({
 // Main 3D Tiles 1.1 .3tz Builder
 // ---------------------------------------------------------------------------
 
+// Compute smooth area-weighted vertex normals across ALL primitives in the extracted scene
+// whenever any primitive lacks `normals`, without overwriting existing source normals.
+// Uses linearity of vector addition (local face cross products per primitive, then exact-position
+// hash merge with 8-bit inline tag) and runs before buildSpatialBvh() so tile edges stay seamless.
+function ensureSceneNormals(scene) {
+    const prims = scene.prims;
+    if (!prims.some((p) => !p.normals)) return;
+
+    let totalVerts = 0;
+    for (const p of prims) totalVerts += p.positions.length / 3;
+    if (totalVerts === 0) {
+        for (const p of prims) {
+            if (!p.normals) p.normals = new Float32Array(0);
+        }
+        return;
+    }
+
+    // Pass 1: Accumulate local face cross products per primitive (sequential, zero hash lookups).
+    const localAccs = new Array(prims.length);
+    for (let pi = 0; pi < prims.length; pi++) {
+        const pos = prims[pi].positions;
+        const idx = prims[pi].indices;
+        const vc = pos.length / 3;
+        const lacc = new Float32Array(pos.length);
+        for (let t = 0; t + 2 < idx.length; t += 3) {
+            const i0 = idx[t], i1 = idx[t + 1], i2 = idx[t + 2];
+            if (i0 >= vc || i1 >= vc || i2 >= vc) continue;
+            const o0 = i0 * 3, o1 = i1 * 3, o2 = i2 * 3;
+            const e1x = pos[o1] - pos[o0];
+            const e1y = pos[o1 + 1] - pos[o0 + 1];
+            const e1z = pos[o1 + 2] - pos[o0 + 2];
+            const e2x = pos[o2] - pos[o0];
+            const e2y = pos[o2 + 1] - pos[o0 + 1];
+            const e2z = pos[o2 + 2] - pos[o0 + 2];
+            const nx = e1y * e2z - e1z * e2y;
+            const ny = e1z * e2x - e1x * e2z;
+            const nz = e1x * e2y - e1y * e2x;
+            if (!Number.isFinite(nx) || !Number.isFinite(ny) || !Number.isFinite(nz)) continue;
+            lacc[o0] += nx; lacc[o0 + 1] += ny; lacc[o0 + 2] += nz;
+            lacc[o1] += nx; lacc[o1 + 1] += ny; lacc[o1 + 2] += nz;
+            lacc[o2] += nx; lacc[o2 + 1] += ny; lacc[o2 + 2] += nz;
+        }
+        localAccs[pi] = lacc;
+    }
+
+    // Pass 2: Merge vertex sums across exact canonical positions (-0.0 == +0.0) with 8-bit tag table.
+    let cap = 16;
+    while (cap < totalVerts * 2) cap *= 2;
+    const mask = cap - 1;
+    const useTag = totalVerts < 0x1000000;
+    const table = new Uint32Array(cap); // (tag8 << 24) | (uid + 1), 0 = empty
+    const uniqueX = new Uint32Array(totalVerts);
+    const uniqueY = new Uint32Array(totalVerts);
+    const uniqueZ = new Uint32Array(totalVerts);
+    const acc = new Float64Array(totalVerts * 3);
+    let uniqueCount = 0;
+    const primUids = new Array(prims.length);
+
+    for (let pi = 0; pi < prims.length; pi++) {
+        const pos = prims[pi].positions;
+        const lacc = localAccs[pi];
+        const vc = pos.length / 3;
+        const posU32 = new Uint32Array(pos.buffer, pos.byteOffset, pos.length);
+        const needUids = !prims[pi].normals;
+        const uids = needUids ? new Uint32Array(vc) : null;
+        for (let i = 0; i < vc; i++) {
+            const o = i * 3;
+            let kx = posU32[o];
+            let ky = posU32[o + 1];
+            let kz = posU32[o + 2];
+            if (kx === 0x80000000) kx = 0;
+            if (ky === 0x80000000) ky = 0;
+            if (kz === 0x80000000) kz = 0;
+            let h = Math.imul(kx ^ 0x9e3779b9, 0x85ebca6b) ^ Math.imul(ky ^ 0xc2b2ae35, 0x27d4eb2f) ^ Math.imul(kz, 0x165667b1);
+            h ^= h >>> 16;
+            h = Math.imul(h, 0x7feb352d);
+            h ^= h >>> 15;
+            const tag = useTag ? ((h >>> 24) << 24) >>> 0 : 0;
+            let slot = h & mask;
+            const ax = lacc[o], ay = lacc[o + 1], az = lacc[o + 2];
+            for (;;) {
+                const entry = table[slot];
+                if (entry === 0) {
+                    const uid = uniqueCount++;
+                    table[slot] = useTag ? (tag | (uid + 1)) : (uid + 1);
+                    uniqueX[uid] = kx;
+                    uniqueY[uid] = ky;
+                    uniqueZ[uid] = kz;
+                    const uo = uid * 3;
+                    acc[uo] = ax; acc[uo + 1] = ay; acc[uo + 2] = az;
+                    if (needUids) uids[i] = uid;
+                    break;
+                }
+                if (!useTag || ((entry & 0xff000000) >>> 0) === tag) {
+                    const uid = (useTag ? (entry & 0x00ffffff) : entry) - 1;
+                    if (uniqueX[uid] === kx && uniqueY[uid] === ky && uniqueZ[uid] === kz) {
+                        const uo = uid * 3;
+                        acc[uo] += ax; acc[uo + 1] += ay; acc[uo + 2] += az;
+                        if (needUids) uids[i] = uid;
+                        break;
+                    }
+                }
+                slot = (slot + 1) & mask;
+            }
+        }
+        primUids[pi] = uids;
+    }
+
+    const unit = new Float32Array(uniqueCount * 3);
+    for (let u = 0; u < uniqueCount; u++) {
+        const o = u * 3;
+        const ax = acc[o], ay = acc[o + 1], az = acc[o + 2];
+        const lenSq = ax * ax + ay * ay + az * az;
+        if (lenSq > 0 && Number.isFinite(lenSq)) {
+            const inv = 1 / Math.sqrt(lenSq);
+            const nx = Math.fround(ax * inv);
+            const ny = Math.fround(ay * inv);
+            const nz = Math.fround(az * inv);
+            if (Number.isFinite(nx) && Number.isFinite(ny) && Number.isFinite(nz)) {
+                unit[o] = nx; unit[o + 1] = ny; unit[o + 2] = nz;
+                continue;
+            }
+        }
+        unit[o] = 0; unit[o + 1] = 1; unit[o + 2] = 0;
+    }
+
+    for (let pi = 0; pi < prims.length; pi++) {
+        if (!prims[pi].normals) {
+            const uids = primUids[pi];
+            const out = new Float32Array(uids.length * 3);
+            for (let i = 0; i < uids.length; i++) {
+                const uo = uids[i] * 3;
+                const dst = i * 3;
+                out[dst] = unit[uo];
+                out[dst + 1] = unit[uo + 1];
+                out[dst + 2] = unit[uo + 2];
+            }
+            prims[pi].normals = out;
+        }
+    }
+}
+
 export async function buildTileset3tz(document, deps, options = {}) {
     if (!document) throw new TypeError('buildTileset3tz: document is required');
     if (!deps || !deps.Document || !deps.io) {
@@ -2841,6 +2983,10 @@ export async function buildTileset3tz(document, deps, options = {}) {
     if (scene.totalTris === 0) {
         throw new Error('Cannot build 3D Tiles archive: document has 0 triangles');
     }
+
+    // Compute smooth area-weighted normals across the full scene before spatial BVH split
+    // so tile exports without source normals never show seams along tile edges.
+    ensureSceneNormals(scene);
 
     onProgress('Partitioning triangles spatially...', 0.15);
     const tPart0 = performance.now();
