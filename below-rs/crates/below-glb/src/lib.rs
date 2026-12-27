@@ -307,4 +307,16 @@ mod tests {
         let error = read_glb(&file("EXT_texture_avif")).unwrap_err().to_string();
         assert!(error.contains("EXT_texture_avif"), "{error}");
     }
+
+    #[test]
+    fn specular_glossiness_materials_keep_their_texture() {
+        let scene = read_glb(&glb(
+            r#"{"asset":{"version":"2.0"},"images":[{"uri":"a.png"}],"textures":[{"source":0}],"materials":[{"extensions":{"KHR_materials_pbrSpecularGlossiness":{"diffuseFactor":[0.5,1,1,1],"diffuseTexture":{"index":0},"glossinessFactor":0.25}}}]}"#,
+        ))
+        .unwrap();
+        let pbr = &scene.materials[0].pbr;
+        assert_eq!(pbr.base_color_texture.as_ref().map(|t| t.index), Some(0));
+        assert_eq!(pbr.base_color_factor, [0.5, 1.0, 1.0, 1.0]);
+        assert_eq!((pbr.metallic_factor, pbr.roughness_factor), (0.0, 0.75));
+    }
 }

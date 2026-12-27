@@ -8,7 +8,7 @@ use crate::json::{parse_json, JsonValue};
 use crate::math::Mat4;
 use crate::types::{
     sniff_image_mime, AlphaMode, GlbError, ImageData, Material, MeshPrim, NormalTextureInfo,
-    OcclusionTextureInfo, Sampler, Scene, Texture, TextureInfo,
+    OcclusionTextureInfo, PbrMetallicRoughness, Sampler, Scene, Texture, TextureInfo,
     TextureTransform,
 };
 
@@ -1132,6 +1132,27 @@ fn parse_materials(arr: &[JsonValue]) -> Vec<Material> {
                 }
                 if let Some(tex) = pbr.get("metallicRoughnessTexture") {
                     mat.pbr.metallic_roughness_texture = parse_tex_info(tex);
+                }
+            }
+            // An older way to describe materials that viewers have dropped. Its colour carries over
+            // as it is; shine carries over unless it comes from a texture, which is left matt.
+            if let Some(old) = m
+                .get("extensions")
+                .and_then(|e| e.get("KHR_materials_pbrSpecularGlossiness"))
+            {
+                mat.pbr = PbrMetallicRoughness {
+                    metallic_factor: 0.0,
+                    roughness_factor: match old.get("specularGlossinessTexture") {
+                        Some(_) => 1.0,
+                        None => 1.0 - old.get_f32("glossinessFactor").unwrap_or(1.0).clamp(0.0, 1.0),
+                    },
+                    base_color_texture: old.get("diffuseTexture").and_then(parse_tex_info),
+                    ..Default::default()
+                };
+                if let Some(f) = old.get_array("diffuseFactor").filter(|f| f.len() >= 4) {
+                    for (to, from) in mat.pbr.base_color_factor.iter_mut().zip(f) {
+                        *to = from.as_f32().unwrap_or(1.0);
+                    }
                 }
             }
             if let Some(nt) = m.get("normalTexture") {
