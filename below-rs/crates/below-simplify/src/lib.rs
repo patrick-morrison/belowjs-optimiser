@@ -26,7 +26,8 @@ pub struct SimplifyOptions<'a> {
     /// Allow permissive collapses on complex / multi-wedge photogrammetry seams.
     /// Matches meshoptimizer `Permissive`. Default: `true`.
     pub permissive: bool,
-    /// Attribute weight applied to `(u, v)` coordinates when `uvs` is `Some`.
+    /// Attribute weight applied to `(u, v)` coordinates when `uvs` is `Some`. With `0.0` the
+    /// coordinates still mark where texture seams are, so no triangle ever crosses one.
     /// Default: `0.5` (matches Below Optimiser `SIMPLIFY_ATTRIBUTE_WEIGHTS = [0.5, 0.5, 100]`).
     pub uv_weight: f32,
     /// Attribute weight applied to `page_ids` when `strict_page_preservation` is `false`.
@@ -255,6 +256,51 @@ mod tests {
             page_tris[page_ids[tri[0] as usize] as usize] += 1;
         }
         assert!(page_tris[0] > 0 && page_tris[1] > 0, "both pages must survive");
+    }
+
+    /// Flat ground cut into square patches that sit in shuffled places in the texture, as
+    /// photogrammetry software packs them. Neighbouring patches share edges but no vertices.
+    fn shuffled_atlas(cells: usize, patch: usize) -> (Vec<[f32; 3]>, Vec<[f32; 2]>, Vec<u32>, Vec<u32>) {
+        let per_side = cells / patch;
+        let slots = per_side * per_side;
+        let (mut positions, mut uvs, mut patches, mut indices) = (vec![], vec![], vec![], vec![]);
+        for p in 0..slots {
+            let (px, py) = (p % per_side, p / per_side);
+            let slot = (p * 37 + 11) % slots; // 37 shares no factor with the slot count
+            let (sx, sy) = (slot % per_side, slot / per_side);
+            let base = positions.len() as u32;
+            for y in 0..=patch {
+                for x in 0..=patch {
+                    positions.push([(px * patch + x) as f32, 0.0, (py * patch + y) as f32]);
+                    let at = |s: usize, k: usize| (s as f32 + 0.05 + 0.9 * k as f32 / patch as f32) / per_side as f32;
+                    uvs.push([at(sx, x), at(sy, y)]);
+                    patches.push(p as u32);
+                }
+            }
+            let w = patch as u32 + 1;
+            for y in 0..patch as u32 {
+                for x in 0..patch as u32 {
+                    let a = base + y * w + x;
+                    indices.extend_from_slice(&[a, a + w, a + 1, a + 1, a + w, a + w + 1]);
+                }
+            }
+        }
+        (positions, uvs, patches, indices)
+    }
+
+    #[test]
+    fn triangles_never_cross_from_one_texture_patch_to_another() {
+        // The larger mesh is split between threads and joined again.
+        for (cells, patch, target) in [(80, 8, 1_500), (480, 24, 40_000)] {
+            let (positions, uvs, patches, indices) = shuffled_atlas(cells, patch);
+            for uv_weight in [0.0, 0.5] {
+                let opts = SimplifyOptions { uv_weight, threads: 4, ..SimplifyOptions::default() };
+                let (out, _) = simplify(&positions, Some(&uvs), None, &indices, target, 0.05, &opts);
+                assert!(out.len() / 3 <= target, "{} triangles, wanted {target}", out.len() / 3);
+                assert_eq!(cross_page_count(&patches, &out), 0);
+                assert!(open_edge_count(&positions, &out) <= cells * 4, "a crack opened along a seam");
+            }
+        }
     }
 
     #[test]

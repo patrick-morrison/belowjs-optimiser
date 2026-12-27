@@ -581,7 +581,7 @@ pub extern "C" fn bw_scene_simplify(target_tris: u32) -> i32 {
         let opts = SimplifyOptions {
             lock_border: true,
             permissive: true,
-            uv_weight: 0.5,
+            uv_weight: 0.0, // seams are kept by topology; weighing UVs as well only costs shape
             page_weight: 100.0,
             strict_page_preservation: true,
             error_absolute: false,
@@ -592,7 +592,7 @@ pub extern "C" fn bw_scene_simplify(target_tris: u32) -> i32 {
         if scene.primitives.len() == 1 {
             let p = &mut scene.primitives[0];
             let (new_idx, _err) =
-                simplify_escalating(&p.positions, None, None, &p.indices, target, limits, &opts);
+                simplify_escalating(&p.positions, p.uvs.as_deref(), None, &p.indices, target, limits, &opts);
             if !new_idx.is_empty() {
                 p.indices = new_idx;
                 compact_prim(p);

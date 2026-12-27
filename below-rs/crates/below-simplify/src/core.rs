@@ -65,101 +65,79 @@ pub fn compute_bounds_scale(positions: &[[f32; 3]]) -> ([f32; 3], f32) {
     }
 }
 
-/// Match every wedge `wa` of canonical vertex `a` to its corresponding wedge `wb` of canonical
-/// vertex `b`. When `uvs.is_none() && page_ids.is_none()` and `b` has multiple wedges, sets
-/// `wb = EMPTY` so Stage D resolves the exact UV-island wedge by direct triangle-edge adjacency!
-#[inline(always)]
-fn match_wedges(
-    a: u32,
-    b: u32,
-    wedge: &[u32],
-    page_ids: Option<&[u32]>,
-    strict_page: bool,
-    shifted_uvs: Option<&[[f32; 2]]>,
-    out: &mut [(u32, u32); 16],
-) -> Option<usize> {
-    // Ultra-fast path: both single-wedge (~95% of all collapses)
-    if wedge[a as usize] == a && wedge[b as usize] == b {
-        if strict_page {
-            if let Some(pids) = page_ids {
-                if pids[a as usize] != pids[b as usize] {
+/// What makes two vertices at the same position different: they sit on different patches of
+/// the texture, or on different texture pages.
+#[derive(Clone, Copy)]
+struct Seams<'a> {
+    indices: &'a [u32],
+    uvs: Option<&'a [[f32; 2]]>,
+    page_ids: Option<&'a [u32]>,
+}
+
+impl Seams<'_> {
+    #[inline(always)]
+    fn same_patch(&self, u: u32, v: u32) -> bool {
+        u == v
+            || (self.uvs.map_or(true, |t| t[u as usize] == t[v as usize])
+                && self.page_ids.map_or(true, |p| p[u as usize] == p[v as usize]))
+    }
+
+    /// Pair every vertex at `a` with the vertex at `b` that it should become.
+    ///
+    /// Each one must already share a triangle edge with its partner, and with only one. Then
+    /// every triangle keeps to its own patch of the texture. Returns `None` if any side of the
+    /// seam at `a` has no edge to `b`: moving it anyway would stretch that side's triangles
+    /// across unrelated parts of the texture.
+    #[inline(always)]
+    fn pair(
+        &self,
+        a: u32,
+        b: u32,
+        adj: &EdgeAdjacency,
+        out: &mut [(u32, u32); 16],
+    ) -> Option<usize> {
+        let edges = adj.slice(a as usize);
+        let corners = adj.corner_slice(a as usize);
+        let mut count = 0usize;
+        for (e, &c) in edges.iter().zip(corners) {
+            let wa = self.indices[c as usize];
+            let slot = match out[..count].iter().position(|p| p.0 == wa) {
+                Some(s) => s,
+                None => {
+                    if count == out.len() {
+                        return None;
+                    }
+                    out[count] = (wa, EMPTY);
+                    count += 1;
+                    count - 1
+                }
+            };
+            let first = c - c % 3;
+            let k = c % 3;
+            for (canon, corner) in [(e.next, first + (k + 1) % 3), (e.prev, first + (k + 2) % 3)] {
+                if canon != b {
+                    continue;
+                }
+                let wb = self.indices[corner as usize];
+                if out[slot].1 == EMPTY {
+                    out[slot].1 = wb;
+                } else if !self.same_patch(out[slot].1, wb) {
                     return None;
                 }
             }
         }
-        out[0] = (a, b);
-        return Some(1);
+        // Vertices split only by normal or colour count as one side of the seam.
+        for i in 0..count {
+            if out[i].1 == EMPTY {
+                let wb = out[..count]
+                    .iter()
+                    .find(|p| p.1 != EMPTY && self.same_patch(p.0, out[i].0))?
+                    .1;
+                out[i].1 = wb;
+            }
+        }
+        (count > 0).then_some(count)
     }
-
-    // Pure geometry mode with UV seams: defer exact wedge matching to Stage D topology scan!
-    if page_ids.is_none() && shifted_uvs.is_none() {
-        let mut count = 0usize;
-        let mut wa = a;
-        loop {
-            if count >= out.len() {
-                return None;
-            }
-            out[count] = (wa, if wedge[b as usize] == b { b } else { EMPTY });
-            count += 1;
-            wa = wedge[wa as usize];
-            if wa == a {
-                break;
-            }
-        }
-        return Some(count);
-    }
-
-    // Attribute / multi-page path: match EVERY wedge `wa` of `a` to a wedge `wb` of `b`
-    let mut count = 0usize;
-    let mut wa = a;
-    loop {
-        if count >= out.len() {
-            return None;
-        }
-        let mut best_wb = EMPTY;
-        let mut best_d2 = f32::INFINITY;
-        let pa = page_ids.map(|p| p[wa as usize]);
-
-        let mut wb = b;
-        loop {
-            let page_ok = match (strict_page, page_ids, pa) {
-                (true, Some(pids), Some(p_a)) => pids[wb as usize] == p_a,
-                _ => true,
-            };
-            if page_ok {
-                let d2 = if let Some(uvs) = shifted_uvs {
-                    let du = uvs[wa as usize][0] - uvs[wb as usize][0];
-                    let dv = uvs[wa as usize][1] - uvs[wb as usize][1];
-                    du * du + dv * dv
-                } else if let (Some(pids), Some(p_a)) = (page_ids, pa) {
-                    if pids[wb as usize] == p_a { 0.0 } else { 1e9 }
-                } else {
-                    0.0
-                };
-                if d2 < best_d2 {
-                    best_d2 = d2;
-                    best_wb = wb;
-                }
-            }
-            wb = wedge[wb as usize];
-            if wb == b {
-                break;
-            }
-        }
-
-        if best_wb == EMPTY {
-            return None;
-        }
-        out[count] = (wa, best_wb);
-        count += 1;
-
-        wa = wedge[wa as usize];
-        if wa == a {
-            break;
-        }
-    }
-
-    Some(count)
 }
 
 #[inline(always)]
@@ -594,6 +572,7 @@ fn simplify_core_dense(
     };
     let strict_page = opts.strict_page_preservation;
     let page_weight_sq = opts.page_weight * opts.page_weight;
+    let seam_pages = page_ids.filter(|_| strict_page);
 
     let mut collapses: Vec<Collapse> = Vec::with_capacity(v_count / 2);
     let mut sorted_collapses: Vec<Collapse> = Vec::with_capacity(v_count / 2);
@@ -634,6 +613,7 @@ fn simplify_core_dense(
         collapses.clear();
         score_candidates(
             &adj,
+            Seams { indices: &active_indices, uvs, page_ids: seam_pages },
             &remap,
             &wedge,
             &kind,
@@ -673,7 +653,7 @@ fn simplify_core_dense(
         let mut removed_est = 0usize;
         let mut accepted = 0usize;
         let mut pairs_buf = [(0u32, 0u32); 16];
-        let mut need_seam_resolve = false;
+        let seams = Seams { indices: &active_indices, uvs, page_ids: seam_pages };
 
         touched_canon.clear();
         touched_verts.clear();
@@ -689,25 +669,10 @@ fn simplify_core_dense(
             }
 
             let pair_count = if !has_seams || (wedge[a as usize] == a && wedge[b as usize] == b) {
-                if strict_page {
-                    if let Some(pids) = page_ids {
-                        if pids[a as usize] != pids[b as usize] {
-                            continue;
-                        }
-                    }
-                }
                 pairs_buf[0] = (a, b);
                 1
             } else {
-                match match_wedges(
-                    a,
-                    b,
-                    &wedge,
-                    page_ids,
-                    strict_page,
-                    suv_slice,
-                    &mut pairs_buf,
-                ) {
+                match seams.pair(a, b, &adj, &mut pairs_buf) {
                     Some(n) => n,
                     None => continue,
                 }
@@ -735,20 +700,12 @@ fn simplify_core_dense(
             quadrics[b as usize].add_assign(&qa);
 
             if has_seams {
-                if let Some(uvq) = uv_quadrics.as_mut() {
-                    for &(wa, wb) in &pairs_buf[..pair_count] {
-                        vert_remap[wa as usize] = wb;
-                        touched_verts.push(wa);
+                for &(wa, wb) in &pairs_buf[..pair_count] {
+                    vert_remap[wa as usize] = wb;
+                    touched_verts.push(wa);
+                    if let Some(uvq) = uv_quadrics.as_mut() {
                         let uq_a = uvq[wa as usize];
                         uvq[wb as usize].add_assign(&uq_a);
-                    }
-                } else {
-                    for &(wa, wb) in &pairs_buf[..pair_count] {
-                        vert_remap[wa as usize] = wb;
-                        touched_verts.push(wa);
-                        if wb == EMPTY {
-                            need_seam_resolve = true;
-                        }
                     }
                 }
             } else if let Some(uvq) = uv_quadrics.as_mut() {
@@ -775,45 +732,6 @@ fn simplify_core_dense(
 
         #[cfg(not(target_arch = "wasm32"))]
         let t_cp = std::time::Instant::now();
-
-        // Exact topology-based UV-seam wedge resolution when `uvs = None && page_ids = None`
-        if need_seam_resolve {
-            for tri in active_indices.chunks_exact(3) {
-                let i0 = tri[0];
-                let i1 = tri[1];
-                let i2 = tri[2];
-                if vert_remap[i0 as usize] == EMPTY {
-                    let target_b = canon_remap[remap[i0 as usize] as usize] & IDX_MASK;
-                    if remap[i1 as usize] == target_b {
-                        vert_remap[i0 as usize] = i1;
-                    } else if remap[i2 as usize] == target_b {
-                        vert_remap[i0 as usize] = i2;
-                    }
-                }
-                if vert_remap[i1 as usize] == EMPTY {
-                    let target_b = canon_remap[remap[i1 as usize] as usize] & IDX_MASK;
-                    if remap[i2 as usize] == target_b {
-                        vert_remap[i1 as usize] = i2;
-                    } else if remap[i0 as usize] == target_b {
-                        vert_remap[i1 as usize] = i0;
-                    }
-                }
-                if vert_remap[i2 as usize] == EMPTY {
-                    let target_b = canon_remap[remap[i2 as usize] as usize] & IDX_MASK;
-                    if remap[i0 as usize] == target_b {
-                        vert_remap[i2 as usize] = i0;
-                    } else if remap[i1 as usize] == target_b {
-                        vert_remap[i2 as usize] = i1;
-                    }
-                }
-            }
-            // Fallback for any degenerate/unattached wedge
-            for &v in &touched_verts {
-                if vert_remap[v as usize] == EMPTY {
-                    vert_remap[v as usize] = canon_remap[remap[v as usize] as usize] & IDX_MASK;
-                }
-            }
-        }
 
         // Linear in-place compaction of active_indices
         let mut write = 0usize;
@@ -893,6 +811,7 @@ fn score_range(
     start: usize,
     end: usize,
     adj: &EdgeAdjacency,
+    seams: Seams<'_>,
     remap: &[u32],
     wedge: &[u32],
     kind: &[u8],
@@ -929,6 +848,14 @@ fn score_range(
         let qa = &quadrics[a];
         let mut best_err = error_limit_sq;
         let mut best_b = EMPTY;
+        let pair_at = |b: u32, out: &mut [(u32, u32); 16]| -> Option<usize> {
+            if !has_seams || (wedge[a] == a_u32 && wedge[b as usize] == b) {
+                out[0] = (a_u32, b);
+                Some(1)
+            } else {
+                seams.pair(a_u32, b, adj, out)
+            }
+        };
 
         // Ultra-fast path for ~95% of vertices: single-wedge Manifold!
         // ZERO `remap[]` reads because `adj` stores canonical neighbor IDs directly!
@@ -942,7 +869,9 @@ fn score_range(
                     }
                     let raw = qa.eval_raw(norm_pos[b as usize]);
                     let err = if raw > 0.0 { raw * inv_w } else { 0.0 };
-                    if err <= best_err {
+                    if err <= best_err
+                        && (!has_seams || wedge[b as usize] == b || pair_at(b, &mut pairs_buf).is_some())
+                    {
                         best_err = err;
                         best_b = b;
                     }
@@ -959,16 +888,7 @@ fn score_range(
                     // Fast path when `b` is also single-wedge; if `b` is a seam vertex, match its wedge!
                     let bw = if !has_seams || wedge[b as usize] == b {
                         b
-                    } else if let Some(n) = match_wedges(
-                        a_u32,
-                        b,
-                        wedge,
-                        page_ids,
-                        strict_page,
-                        shifted_uvs,
-                        &mut pairs_buf,
-                    ) {
-                        debug_assert!(n == 1);
+                    } else if pair_at(b, &mut pairs_buf).is_some() {
                         pairs_buf[0].1
                     } else {
                         continue;
@@ -996,15 +916,7 @@ fn score_range(
                         continue;
                     }
                 }
-                let pair_count = match match_wedges(
-                    a_u32,
-                    b,
-                    wedge,
-                    page_ids,
-                    strict_page,
-                    shifted_uvs,
-                    &mut pairs_buf,
-                ) {
+                let pair_count = match pair_at(b, &mut pairs_buf) {
                     Some(n) => n,
                     None => continue,
                 };
@@ -1035,15 +947,7 @@ fn score_range(
                     if oc > 0 || (ka == KIND_BORDER && ic != 1) {
                         continue;
                     }
-                    let pair_count = match match_wedges(
-                        a_u32,
-                        b,
-                        wedge,
-                        page_ids,
-                        strict_page,
-                        shifted_uvs,
-                        &mut pairs_buf,
-                    ) {
+                    let pair_count = match pair_at(b, &mut pairs_buf) {
                         Some(n) => n,
                         None => continue,
                     };
@@ -1079,6 +983,7 @@ fn score_range(
 #[allow(clippy::too_many_arguments)]
 fn score_candidates(
     adj: &EdgeAdjacency,
+    seams: Seams<'_>,
     remap: &[u32],
     wedge: &[u32],
     kind: &[u8],
@@ -1119,6 +1024,7 @@ fn score_candidates(
                         start,
                         end,
                         adj,
+                        seams,
                         remap,
                         wedge,
                         kind,
@@ -1152,6 +1058,7 @@ fn score_candidates(
         0,
         v_count,
         adj,
+        seams,
         remap,
         wedge,
         kind,

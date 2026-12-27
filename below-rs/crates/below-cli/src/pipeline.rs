@@ -611,7 +611,7 @@ fn simplify_scene_joint(scene: &mut Scene, target_tris: usize, error_limit: f32,
     let opts = SimplifyOptions {
         lock_border: true,
         permissive: true,
-        uv_weight: 0.5,
+        uv_weight: 0.0, // seams are kept by topology; weighing UVs as well only costs shape
         page_weight: 100.0,
         strict_page_preservation: true,
         error_absolute: false,
@@ -622,7 +622,7 @@ fn simplify_scene_joint(scene: &mut Scene, target_tris: usize, error_limit: f32,
     if scene.primitives.len() == 1 {
         let p = &mut scene.primitives[0];
         let (new_idx, rel_err) =
-            simplify_escalating(&p.positions, None, None, &p.indices, target_tris, limits, &opts);
+            simplify_escalating(&p.positions, p.uvs.as_deref(), None, &p.indices, target_tris, limits, &opts);
         if !new_idx.is_empty() {
             p.indices = new_idx;
             below_glb::compact_prim(p);
@@ -1113,7 +1113,7 @@ impl<'a> TileProcessor for BelowTileProcessor<'a> {
         let opts = SimplifyOptions {
             lock_border: true,
             permissive: true,
-            uv_weight: 0.5,
+            uv_weight: 0.0, // seams are kept by topology; weighing UVs as well only costs shape
             page_weight: 100.0,
             strict_page_preservation: true,
             error_absolute: false,
@@ -1124,7 +1124,7 @@ impl<'a> TileProcessor for BelowTileProcessor<'a> {
         if slices.len() == 1 {
             let s = &slices[0];
             let (new_idx, rel_err) =
-                simplify_escalating(&s.positions, None, None, &s.indices, target_tris, limits, &opts);
+                simplify_escalating(&s.positions, s.uv0.as_deref(), None, &s.indices, target_tris, limits, &opts);
             let out = if !new_idx.is_empty() {
                 vec![compact_slice(s, &new_idx)]
             } else {

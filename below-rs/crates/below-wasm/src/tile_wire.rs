@@ -206,7 +206,7 @@ impl<'a> WasmTileProcessor<'a> {
         let opts = SimplifyOptions {
             lock_border: true,
             permissive: true,
-            uv_weight: 0.5,
+            uv_weight: 0.0, // seams are kept by topology; weighing UVs as well only costs shape
             page_weight: 100.0,
             strict_page_preservation: true,
             error_absolute: false,
@@ -217,7 +217,7 @@ impl<'a> WasmTileProcessor<'a> {
         if slices.len() == 1 {
             let s = &slices[0];
             let (new_idx, rel_err) =
-                simplify_escalating(&s.positions, None, None, &s.indices, target_tris, limits, &opts);
+                simplify_escalating(&s.positions, s.uv0.as_deref(), None, &s.indices, target_tris, limits, &opts);
             let out = if !new_idx.is_empty() {
                 vec![compact_slice(s, &new_idx)]
             } else {

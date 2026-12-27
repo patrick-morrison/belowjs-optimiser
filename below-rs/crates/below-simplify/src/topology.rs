@@ -244,6 +244,9 @@ pub struct HalfEdge {
 pub struct EdgeAdjacency {
     pub offsets: Vec<u32>,
     pub data: Vec<HalfEdge>,
+    /// Position in `indices` of the corner behind each `data` entry. It gives back the exact
+    /// vertices (not just canonical ones) around a texture seam. Empty when there are no seams.
+    pub corners: Vec<u32>,
 }
 
 impl EdgeAdjacency {
@@ -251,6 +254,7 @@ impl EdgeAdjacency {
         Self {
             offsets: vec![0u32; vertex_count + 1],
             data: Vec::with_capacity(max_indices),
+            corners: Vec::new(),
         }
     }
 
@@ -304,7 +308,10 @@ impl EdgeAdjacency {
                 self.data[p2] = HalfEdge { next: v0, prev: v1 };
             }
         } else {
-            for tri in indices.chunks_exact(3) {
+            self.corners.clear();
+            self.corners.resize(total, 0);
+            for (t, tri) in indices.chunks_exact(3).enumerate() {
+                let first = (t * 3) as u32;
                 let r0 = remap[tri[0] as usize];
                 let r1 = remap[tri[1] as usize];
                 let r2 = remap[tri[2] as usize];
@@ -312,14 +319,17 @@ impl EdgeAdjacency {
                 let p0 = self.offsets[r0 as usize] as usize;
                 self.offsets[r0 as usize] = (p0 + 1) as u32;
                 self.data[p0] = HalfEdge { next: r1, prev: r2 };
+                self.corners[p0] = first;
 
                 let p1 = self.offsets[r1 as usize] as usize;
                 self.offsets[r1 as usize] = (p1 + 1) as u32;
                 self.data[p1] = HalfEdge { next: r2, prev: r0 };
+                self.corners[p1] = first + 1;
 
                 let p2 = self.offsets[r2 as usize] as usize;
                 self.offsets[r2 as usize] = (p2 + 1) as u32;
                 self.data[p2] = HalfEdge { next: r0, prev: r1 };
+                self.corners[p2] = first + 2;
             }
         }
 
@@ -334,6 +344,14 @@ impl EdgeAdjacency {
         let start = self.offsets[canon_v] as usize;
         let end = self.offsets[canon_v + 1] as usize;
         &self.data[start..end]
+    }
+
+    /// Corners matching [`Self::slice`]. Only call this on a mesh with seams.
+    #[inline(always)]
+    pub fn corner_slice(&self, canon_v: usize) -> &[u32] {
+        let start = self.offsets[canon_v] as usize;
+        let end = self.offsets[canon_v + 1] as usize;
+        &self.corners[start..end]
     }
 }
 
