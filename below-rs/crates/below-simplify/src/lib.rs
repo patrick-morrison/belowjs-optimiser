@@ -304,6 +304,52 @@ mod tests {
     }
 
     #[test]
+    fn a_ragged_patch_outline_on_flat_ground_is_not_straightened() {
+        // Flat ground in two patches that meet along a zigzag. Its shape is no reason to keep the
+        // zigzag, but a triangle that cuts across it reads the texture outside its patch.
+        let cells = 160usize;
+        let left = |x: usize, y: usize| x < 74 + (y % 24).min(24 - y % 24);
+        let (mut positions, mut uvs, mut patches, mut indices) = (vec![], vec![], vec![], vec![]);
+        for patch in 0..2u32 {
+            let mut ids = vec![u32::MAX; (cells + 1) * (cells + 1)];
+            for (x, y) in (0..cells * cells).map(|i| (i % cells, i / cells)) {
+                if left(x, y) != (patch == 0) {
+                    continue;
+                }
+                let [a, b, c, d] = [(x, y), (x + 1, y), (x, y + 1), (x + 1, y + 1)].map(|(x, y)| {
+                    let id = &mut ids[y * (cells + 1) + x];
+                    if *id == u32::MAX {
+                        *id = positions.len() as u32;
+                        positions.push([x as f32, 0.0, y as f32]);
+                        uvs.push([(x as f32 / cells as f32 + patch as f32) / 2.0, y as f32 / cells as f32]);
+                        patches.push(patch);
+                    }
+                    *id
+                });
+                indices.extend_from_slice(&[a, c, b, b, c, d]);
+            }
+        }
+        let target = 3_000;
+        let (out, _) = simplify(&positions, Some(&uvs), None, &indices, target, 0.05, &SimplifyOptions { uv_weight: 0.0, ..SimplifyOptions::default() });
+        assert!(out.len() / 3 <= target, "{} triangles, wanted {target}", out.len() / 3);
+        assert_eq!(cross_page_count(&patches, &out), 0);
+        let mut outside = 0.0;
+        for t in out.chunks_exact(3) {
+            let [a, b, c] = [t[0], t[1], t[2]].map(|i| positions[i as usize]);
+            let area = ((b[0] - a[0]) * (c[2] - a[2]) - (c[0] - a[0]) * (b[2] - a[2])).abs() / 2.0;
+            let n = 12;
+            let mut wrong = 0;
+            for (i, j) in (0..n * n).map(|k| (k / n, k % n)).filter(|(i, j)| i + j < n) {
+                let (u, v) = ((i as f32 + 0.33) / n as f32, (j as f32 + 0.33) / n as f32);
+                let at = |k: usize| (a[k] + u * (b[k] - a[k]) + v * (c[k] - a[k])) as usize;
+                wrong += (left(at(0), at(2)) != (patches[t[0] as usize] == 0)) as usize;
+            }
+            outside += area * wrong as f32 / (n * (n + 1) / 2) as f32;
+        }
+        assert!(outside < 5.0, "{outside} cells of ground read the wrong part of the texture");
+    }
+
+    #[test]
     fn unlit_vertex_color_mesh_preserves_normals_and_colors() {
         let size = 80usize;
         let mut positions = Vec::new();

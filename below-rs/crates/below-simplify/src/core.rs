@@ -140,6 +140,139 @@ impl Seams<'_> {
     }
 }
 
+/// The outlines of the texture's patches, so collapses along a seam can keep to them.
+///
+/// A patch often has a ragged outline even where the surface is flat. Straightening it changes no
+/// shape, but the triangles beside it then read whatever lies outside the patch. So each vertex on
+/// an outline keeps the lines that ran through it, as a quadric in texture space, and may not move
+/// further from them than `limit`.
+struct Outlines<'a> {
+    uvs: &'a [[f32; 2]],
+    slot: Vec<u32>,
+    lines: Vec<[f64; 7]>,
+    /// Mean squared distance allowed, in texture widths. It grows when the model can't be made
+    /// smaller without it.
+    limit: f64,
+}
+
+/// One texel of a 4096 texture, squared.
+const OUTLINE_LIMIT: f64 = 1.0 / (4096.0 * 4096.0);
+
+impl<'a> Outlines<'a> {
+    fn new(
+        uvs: &'a [[f32; 2]],
+        indices: &[u32],
+        remap: &[u32],
+        kind: &[u8],
+        adj: &EdgeAdjacency,
+    ) -> Self {
+        let mut out = Self { uvs, slot: vec![EMPTY; remap.len()], lines: Vec::new(), limit: OUTLINE_LIMIT };
+        for tri in indices.chunks_exact(3) {
+            for k in 0..3 {
+                let (va, vb) = (tri[k], tri[(k + 1) % 3]);
+                let (ra, rb) = (remap[va as usize], remap[vb as usize]);
+                if kind[ra as usize] == KIND_MANIFOLD && kind[rb as usize] == KIND_MANIFOLD {
+                    continue;
+                }
+                // The triangle on the other side of the edge, if it carries on the same patch.
+                let continues = adj
+                    .slice(ra as usize)
+                    .iter()
+                    .zip(adj.corner_slice(ra as usize))
+                    .any(|(e, &c)| {
+                        e.prev == rb && {
+                            let before = c - c % 3 + (c % 3 + 2) % 3;
+                            uvs[indices[c as usize] as usize] == uvs[va as usize]
+                                && uvs[indices[before as usize] as usize] == uvs[vb as usize]
+                        }
+                    });
+                if !continues {
+                    out.add_edge(va, vb);
+                }
+            }
+        }
+        out
+    }
+
+    fn add_edge(&mut self, va: u32, vb: u32) {
+        let (a, b) = (self.uvs[va as usize], self.uvs[vb as usize]);
+        let (du, dv) = (b[0] as f64 - a[0] as f64, b[1] as f64 - a[1] as f64);
+        let len = du.hypot(dv);
+        if !(len > 0.0 && len.is_finite()) {
+            return;
+        }
+        let (nx, ny) = (-dv / len, du / len);
+        let d = -(nx * a[0] as f64 + ny * a[1] as f64);
+        let line = [nx * nx, nx * ny, ny * ny, nx * d, ny * d, d * d, 1.0].map(|q| q * len);
+        self.add(va, &line);
+        self.add(vb, &line);
+    }
+
+    fn add(&mut self, v: u32, line: &[f64; 7]) {
+        let slot = &mut self.slot[v as usize];
+        if *slot == EMPTY {
+            *slot = self.lines.len() as u32;
+            self.lines.push([0.0; 7]);
+        }
+        for (to, from) in self.lines[*slot as usize].iter_mut().zip(line) {
+            *to += from;
+        }
+    }
+
+    /// Whether every vertex in `pairs` stays close to its outline when moved to its partner.
+    fn allow(&self, pairs: &[(u32, u32)]) -> bool {
+        pairs.iter().all(|&(wa, wb)| {
+            let slot = self.slot[wa as usize];
+            slot == EMPTY || {
+                let q = &self.lines[slot as usize];
+                let (u, v) = (self.uvs[wb as usize][0] as f64, self.uvs[wb as usize][1] as f64);
+                let sum = u * (q[0] * u + 2.0 * (q[1] * v + q[3])) + v * (q[2] * v + 2.0 * q[4]) + q[5];
+                sum <= self.limit * q[6]
+            }
+        })
+    }
+
+    /// Double the distance allowed. Returns `false` once it covers the whole texture.
+    fn loosen(&mut self) -> bool {
+        self.limit *= 4.0;
+        self.limit < 4.0
+    }
+
+    fn merge(&mut self, wa: u32, wb: u32) {
+        let slot = self.slot[wa as usize];
+        if slot != EMPTY {
+            let line = self.lines[slot as usize];
+            self.add(wb, &line);
+        }
+    }
+
+    /// Whether the move would turn a triangle over within the texture.
+    fn folds(&self, pairs: &[(u32, u32)], corners: &[u32], indices: &[u32], vert_remap: &[u32]) -> bool {
+        let at = |v: u32| {
+            let t = self.uvs[v as usize];
+            [t[0] as f64, t[1] as f64]
+        };
+        let area = |a: [f64; 2], b: [f64; 2], c: [f64; 2]| {
+            (b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1])
+        };
+        corners.iter().any(|&c| {
+            let (first, k) = (c - c % 3, c % 3);
+            let wa = indices[c as usize];
+            let Some(&(_, wb)) = pairs.iter().find(|p| p.0 == wa) else {
+                return false;
+            };
+            let to = at(wb);
+            let n = at(vert_remap[indices[(first + (k + 1) % 3) as usize] as usize]);
+            let p = at(vert_remap[indices[(first + (k + 2) % 3) as usize] as usize]);
+            // Triangles along the collapsing edge disappear.
+            n != to && p != to && n != p && {
+                let old = area(at(wa), n, p);
+                old != 0.0 && old * area(to, n, p) <= 0.0
+            }
+        })
+    }
+}
+
 #[inline(always)]
 fn eval_collapse_error(
     qa: &Quadric,
@@ -556,6 +689,10 @@ fn simplify_core_dense(
         }
     }
 
+    let mut outlines = uvs
+        .filter(|_| has_seams)
+        .map(|t| Outlines::new(t, &active_indices, &remap, &kind, &adj));
+
     // 5. Batched simplification rounds
     #[cfg(not(target_arch = "wasm32"))]
     let ms_quad = t_q0.elapsed().as_secs_f64() * 1000.0;
@@ -625,6 +762,7 @@ fn simplify_core_dense(
             page_ids,
             strict_page,
             page_weight_sq,
+            outlines.as_ref(),
             can_collapse,
             error_limit_sq,
             has_seams,
@@ -636,6 +774,9 @@ fn simplify_core_dense(
         { ms_score += t_sc.elapsed().as_secs_f64() * 1000.0; }
 
         if collapses.is_empty() {
+            if outlines.as_mut().is_some_and(Outlines::loosen) {
+                continue;
+            }
             break;
         }
 
@@ -690,6 +831,12 @@ fn simplify_core_dense(
                 _ => continue,
             };
 
+            if let Some(o) = &outlines {
+                if o.folds(&pairs_buf[..pair_count], adj.corner_slice(a as usize), &active_indices, &vert_remap) {
+                    continue;
+                }
+            }
+
             // Accept collapse a -> b! Lock both `a` and `b` in fused `canon_remap`.
             canon_remap[a as usize] = b | LOCK_BIT;
             canon_remap[b as usize] = b | LOCK_BIT;
@@ -703,6 +850,9 @@ fn simplify_core_dense(
                 for &(wa, wb) in &pairs_buf[..pair_count] {
                     vert_remap[wa as usize] = wb;
                     touched_verts.push(wa);
+                    if let Some(o) = outlines.as_mut() {
+                        o.merge(wa, wb);
+                    }
                     if let Some(uvq) = uv_quadrics.as_mut() {
                         let uq_a = uvq[wa as usize];
                         uvq[wb as usize].add_assign(&uq_a);
@@ -727,6 +877,9 @@ fn simplify_core_dense(
         { ms_apply += t_ap.elapsed().as_secs_f64() * 1000.0; }
 
         if accepted == 0 {
+            if outlines.as_mut().is_some_and(Outlines::loosen) {
+                continue;
+            }
             break;
         }
 
@@ -783,6 +936,12 @@ fn simplify_core_dense(
         #[cfg(not(target_arch = "wasm32"))]
         { ms_compact += t_cp.elapsed().as_secs_f64() * 1000.0; }
 
+        // Too few moves keep to the outlines. Give them more room rather than flatten the shape.
+        if actual_removed * 10 < current_tris && write / 3 > target_tris {
+            if let Some(o) = outlines.as_mut() {
+                o.loosen();
+            }
+        }
         if actual_removed == 0 {
             break;
         }
@@ -823,6 +982,7 @@ fn score_range(
     page_ids: Option<&[u32]>,
     strict_page: bool,
     page_weight_sq: f32,
+    outlines: Option<&Outlines<'_>>,
     can_collapse: &[[bool; 5]; 5],
     error_limit_sq: f32,
     has_seams: bool,
@@ -859,7 +1019,8 @@ fn score_range(
 
         // Ultra-fast path for ~95% of vertices: single-wedge Manifold!
         // ZERO `remap[]` reads because `adj` stores canonical neighbor IDs directly!
-        if ka == KIND_MANIFOLD && (!has_seams || wedge[a] == a_u32) {
+        let on_outline = outlines.is_some_and(|o| o.slot[a] != EMPTY);
+        if ka == KIND_MANIFOLD && !on_outline && (!has_seams || wedge[a] == a_u32) {
             let inv_w = if qa.w > 1e-20 { 1.0 / qa.w } else { 0.0 };
             if !has_uv {
                 for e in edges {
@@ -931,7 +1092,7 @@ fn score_range(
                     strict_page,
                     page_weight_sq,
                 );
-                if err <= best_err {
+                if err <= best_err && outlines.map_or(true, |o| o.allow(&pairs_buf[..pair_count])) {
                     best_err = err;
                     best_b = b;
                 }
@@ -962,7 +1123,7 @@ fn score_range(
                         strict_page,
                         page_weight_sq,
                     );
-                    if err <= best_err {
+                    if err <= best_err && outlines.map_or(true, |o| o.allow(&pairs_buf[..pair_count])) {
                         best_err = err;
                         best_b = b;
                     }
@@ -995,6 +1156,7 @@ fn score_candidates(
     page_ids: Option<&[u32]>,
     strict_page: bool,
     page_weight_sq: f32,
+    outlines: Option<&Outlines<'_>>,
     can_collapse: &[[bool; 5]; 5],
     error_limit_sq: f32,
     has_seams: bool,
@@ -1036,6 +1198,7 @@ fn score_candidates(
                         page_ids,
                         strict_page,
                         page_weight_sq,
+                        outlines,
                         can_collapse,
                         error_limit_sq,
                         has_seams,
@@ -1070,6 +1233,7 @@ fn score_candidates(
         page_ids,
         strict_page,
         page_weight_sq,
+        outlines,
         can_collapse,
         error_limit_sq,
         has_seams,
