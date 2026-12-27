@@ -885,6 +885,7 @@ pub extern "C" fn bw_scene_build_3tz(
             root_transform: None,
             threads: 1,
             generator: "below-rs/below-wasm".to_string(),
+            asset_extras: scene.credits_json(),
             ..Default::default()
         };
         let processor = WasmTileProcessor { meta: &meta, codec };
@@ -1518,6 +1519,7 @@ pub extern "C" fn bw_tile_pack_3tz(codec: u32, texture_mode: u32) -> i32 {
         let tileset = Tileset {
             version: "1.1".to_string(),
             generator: "below-rs/below-wasm".to_string(),
+            asset_extras: scene.credits_json(),
             geometric_error: if root_err > 0.0 {
                 root_err * 2.0
             } else {

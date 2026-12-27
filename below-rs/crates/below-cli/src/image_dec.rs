@@ -1,5 +1,5 @@
-//! Zero-dependency pure-Rust PNG (RFC 1950/1951 DEFLATE) and JPEG (Baseline + Progressive DCT)
-//! image decoder for `below-cli` -> `belowktx` multi-threaded KTX2 encoding.
+//! Pure-Rust PNG (RFC 1950/1951 DEFLATE) and JPEG (Baseline + Progressive DCT) image decoder for
+//! `below-cli` -> `belowktx` multi-threaded KTX2 encoding. WebP is read by the `image-webp` crate.
 
 /// Decoded tightly-packed 8-bit RGB (`channels == 3`) or RGBA (`channels == 4`) image.
 pub struct DecodedImage {
@@ -28,55 +28,144 @@ pub fn detect_mime(bytes: &[u8]) -> Option<&'static str> {
     None
 }
 
-/// Decode a PNG or JPEG byte buffer into tightly-packed RGB8 or RGBA8 pixels.
+/// Decode a PNG, JPEG or WebP byte buffer into tightly-packed RGB8 or RGBA8 pixels.
 pub fn decode_image(bytes: &[u8]) -> Result<DecodedImage, String> {
     match detect_mime(bytes) {
         Some("image/png") => decode_png(bytes),
         Some("image/jpeg") => decode_jpeg(bytes),
+        Some("image/webp") => decode_webp(bytes),
         Some(other) => Err(format!("Unsupported image format for decode: {other}")),
         None => Err("Unrecognized image magic bytes".into()),
     }
 }
 
-/// Ensure dimensions are divisible by 4 (required by ETC1S / BelowKTX) via bilinear resample if needed.
-pub fn ensure_multiple_of_4(img: DecodedImage) -> DecodedImage {
-    let tw = ((img.width + 3) / 4) * 4;
-    let th = ((img.height + 3) / 4) * 4;
-    if tw == img.width && th == img.height {
+fn decode_webp(bytes: &[u8]) -> Result<DecodedImage, String> {
+    let fail = |e| format!("Couldn't read WebP image: {e}");
+    let mut decoder = image_webp::WebPDecoder::new(std::io::Cursor::new(bytes)).map_err(fail)?;
+    let (width, height) = decoder.dimensions();
+    let size = decoder.output_buffer_size().ok_or("WebP image is too large")?;
+    let mut pixels = vec![0u8; size];
+    decoder.read_image(&mut pixels).map_err(fail)?;
+    Ok(DecodedImage {
+        width,
+        height,
+        channels: if decoder.has_alpha() { 4 } else { 3 },
+        pixels,
+    })
+}
+
+/// The size to encode an image at: neither side above `max`, same proportions, and both sides
+/// divisible by 4 as KTX2 textures need.
+pub fn fitted_size(width: u32, height: u32, max: u32) -> (u32, u32) {
+    let max = (max / 4).max(1) * 4;
+    let longest = width.max(height);
+    if longest <= max {
+        return (width.next_multiple_of(4).min(max), height.next_multiple_of(4).min(max));
+    }
+    let fit = |side: u32| {
+        let scaled = side as f64 * max as f64 / longest as f64;
+        (((scaled / 4.0).round() as u32) * 4).clamp(4, max)
+    };
+    (fit(width), fit(height))
+}
+
+/// Which source pixels each output pixel covers, and by how much. The weights add up to 1.
+fn coverage(from: usize, to: usize) -> Vec<(usize, Vec<f32>)> {
+    let step = from as f64 / to as f64;
+    (0..to)
+        .map(|i| {
+            // Stretching has no area to average, so it blends the two nearest pixels.
+            let centre = (i as f64 + 0.5) * step;
+            let half = (step / 2.0).max(0.5);
+            let (lo, hi) = ((centre - half).max(0.0), (centre + half).min(from as f64));
+            let first = lo.floor() as usize;
+            let last = (hi.ceil() as usize).min(from).max(first + 1);
+            let weights = (first..last)
+                .map(|k| (((k + 1) as f64).min(hi) - (k as f64).max(lo)).max(0.0) / (hi - lo))
+                .map(|w| w as f32)
+                .collect();
+            (first, weights)
+        })
+        .collect()
+}
+
+/// Resize by averaging the area each new pixel covers. Colour is averaged as light, so that fine
+/// bright and dark detail keeps its brightness.
+pub fn resize(img: DecodedImage, width: u32, height: u32, is_srgb: bool) -> DecodedImage {
+    if (width, height) == (img.width, img.height) {
         return img;
     }
     let ch = img.channels;
-    let mut out = vec![0u8; (tw as usize) * (th as usize) * ch];
-    let sw = img.width as usize;
-    let sh = img.height as usize;
-    for y in 0..th as usize {
-        let sy = ((y as f32 + 0.5) * (sh as f32 / th as f32) - 0.5).clamp(0.0, (sh - 1) as f32);
-        let y0 = sy.floor() as usize;
-        let y1 = (y0 + 1).min(sh - 1);
-        let fy = sy - y0 as f32;
-        for x in 0..tw as usize {
-            let sx = ((x as f32 + 0.5) * (sw as f32 / tw as f32) - 0.5).clamp(0.0, (sw - 1) as f32);
-            let x0 = sx.floor() as usize;
-            let x1 = (x0 + 1).min(sw - 1);
-            let fx = sx - x0 as f32;
-            let dst = (y * tw as usize + x) * ch;
-            let p00 = (y0 * sw + x0) * ch;
-            let p10 = (y0 * sw + x1) * ch;
-            let p01 = (y1 * sw + x0) * ch;
-            let p11 = (y1 * sw + x1) * ch;
-            for c in 0..ch {
-                let top = img.pixels[p00 + c] as f32 * (1.0 - fx) + img.pixels[p10 + c] as f32 * fx;
-                let bot = img.pixels[p01 + c] as f32 * (1.0 - fx) + img.pixels[p11 + c] as f32 * fx;
-                out[dst + c] = (top * (1.0 - fy) + bot * fy + 0.5).clamp(0.0, 255.0) as u8;
+    let (sw, tw) = (img.width as usize, width as usize);
+    let columns = coverage(sw, tw);
+    let rows = coverage(img.height as usize, height as usize);
+
+    let to_light: Vec<f32> = (0..256)
+        .map(|v| {
+            let s = v as f32 / 255.0;
+            if !is_srgb {
+                s
+            } else if s <= 0.04045 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            }
+        })
+        .collect();
+    const STEPS: f32 = 65535.0;
+    let from_light: Vec<u8> = (0..=STEPS as u32)
+        .map(|v| {
+            let l = v as f32 / STEPS;
+            let s = if !is_srgb {
+                l
+            } else if l <= 0.0031308 {
+                l * 12.92
+            } else {
+                1.055 * l.powf(1.0 / 2.4) - 0.055
+            };
+            (s * 255.0 + 0.5) as u8
+        })
+        .collect();
+
+    // Rows shared by two output rows are narrowed once and kept.
+    let mut narrowed: std::collections::VecDeque<(usize, Vec<f32>)> = Default::default();
+    let narrow = |y: usize| -> Vec<f32> {
+        let src = &img.pixels[y * sw * ch..(y + 1) * sw * ch];
+        let mut out = vec![0f32; tw * ch];
+        for (x, (first, weights)) in columns.iter().enumerate() {
+            for (k, w) in weights.iter().enumerate() {
+                for c in 0..ch {
+                    let v = src[(first + k) * ch + c];
+                    out[x * ch + c] += w * if c == 3 { v as f32 / 255.0 } else { to_light[v as usize] };
+                }
             }
         }
+        out
+    };
+    let mut pixels = Vec::with_capacity(tw * height as usize * ch);
+    let mut sum = vec![0f32; tw * ch];
+    for (first, weights) in &rows {
+        while narrowed.front().is_some_and(|(y, _)| y < first) {
+            narrowed.pop_front();
+        }
+        sum.fill(0.0);
+        for (k, w) in weights.iter().enumerate() {
+            if narrowed.len() <= k {
+                narrowed.push_back((first + k, narrow(first + k)));
+            }
+            for (s, v) in sum.iter_mut().zip(&narrowed[k].1) {
+                *s += w * v;
+            }
+        }
+        for (i, &v) in sum.iter().enumerate() {
+            pixels.push(if i % ch == 3 {
+                (v * 255.0 + 0.5) as u8
+            } else {
+                from_light[(v * STEPS + 0.5).min(STEPS) as usize]
+            });
+        }
     }
-    DecodedImage {
-        width: tw,
-        height: th,
-        channels: ch,
-        pixels: out,
-    }
+    DecodedImage { width, height, channels: ch, pixels }
 }
 
 // ===========================================================================
@@ -1641,4 +1730,42 @@ fn decode_progressive_scan(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod resize_tests {
+    use super::*;
+
+    #[test]
+    fn sizes_fit_the_limit_in_whole_blocks() {
+        assert_eq!(fitted_size(8192, 8192, 4096), (4096, 4096));
+        assert_eq!(fitted_size(8192, 2048, 4096), (4096, 1024));
+        assert_eq!(fitted_size(5000, 3000, 4096), (4096, 2456));
+        assert_eq!(fitted_size(4095, 1021, 4096), (4096, 1024));
+        assert_eq!(fitted_size(100_000, 2, 4096), (4096, 4));
+        assert_eq!(fitted_size(4100, 4100, 1001), (1000, 1000));
+    }
+
+    #[test]
+    fn shrinking_keeps_colour_and_position() {
+        // Left half one colour, right half fine black and white stripes.
+        let (w, h) = (300usize, 100usize);
+        let mut pixels = Vec::new();
+        for _ in 0..h {
+            for x in 0..w {
+                let stripe = if x % 2 == 0 { 255 } else { 0 };
+                pixels.extend_from_slice(&if x < w / 2 { [200, 100, 50] } else { [stripe; 3] });
+            }
+        }
+        let img = DecodedImage { width: 300, height: 100, channels: 3, pixels };
+        let out = resize(img, 100, 32, true);
+        assert_eq!(out.pixels.len(), 100 * 32 * 3);
+        for y in [0, 15, 31] {
+            let at = |x: usize| &out.pixels[(y * 100 + x) * 3..][..3];
+            assert_eq!(at(10), [200, 100, 50]);
+            // Half the light is a mid grey of 188, not 128. Three stripes to a pixel wobble around it.
+            let grey: f32 = (60..90).map(|x| at(x)[0] as f32).sum::<f32>() / 30.0;
+            assert!((grey - 186.0).abs() < 6.0, "stripes became {grey}");
+        }
+    }
 }

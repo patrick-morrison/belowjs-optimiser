@@ -97,6 +97,9 @@ test('CLI tile -> untile round-trips exact tris, bboxes, KTX2, depth, and transf
   try {
     const io = new NodeIO().registerExtensions(ALL_EXTENSIONS);
     const srcDoc = makeGridGlb(16, 2);
+    const extras = { author: 'A. Diver', license: 'CC-BY-4.0', source: 'https://example.com/wreck' };
+    Object.assign(srcDoc.getRoot().getAsset(), { copyright: '2023 A. Diver', extras });
+    const credits = { copyright: '2023 A. Diver', ...extras };
     const srcGlb = join(dir, 'src.glb');
     writeFileSync(srcGlb, await io.writeBinary(srcDoc));
 
@@ -122,6 +125,8 @@ test('CLI tile -> untile round-trips exact tris, bboxes, KTX2, depth, and transf
     assert.equal(stRaw.version, 2);
     assert.equal(stRaw.tris, 1024);
     assert.equal(stRaw.textures, 2);
+    assert.equal(stRaw.json.asset.copyright, credits.copyright);
+    assert.deepEqual(stRaw.json.asset.extras, credits);
     assert.ok(stRaw.json.extensionsRequired?.includes('KHR_texture_basisu'));
 
     // 2. Depth=0 untile (single root tile!)
@@ -135,6 +140,8 @@ test('CLI tile -> untile round-trips exact tris, bboxes, KTX2, depth, and transf
     const simpRes = await untileFrom3tz(out3tz, { output: mergedSimp, weld: true, targetPolygons: 400, useDraco: true, concurrency: 2 });
     assert.ok(simpRes.polygonsAfter <= 420);
     const stSimp = readGlbStats(mergedSimp);
+    assert.equal(stSimp.json.asset.copyright, credits.copyright);
+    assert.deepEqual(stSimp.json.asset.extras, credits);
     assert.ok(stSimp.json.extensionsRequired?.includes('KHR_draco_mesh_compression'));
 
     // 4. Directory tileset.json with non-identity root.transform (translate Z+10 in 3D Tiles Z-up = Y+10 in glTF Y-up!)
@@ -150,6 +157,7 @@ test('CLI tile -> untile round-trips exact tris, bboxes, KTX2, depth, and transf
     }
     const tilesetPath = join(extDir, 'tileset.json');
     const ts = JSON.parse(readFileSync(tilesetPath, 'utf8'));
+    assert.deepEqual(ts.asset.extras, credits);
     ts.root.transform = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 5, 0, 10, 1]; // +5 X, +10 Z (up in Z-up!)
     writeFileSync(tilesetPath, JSON.stringify(ts));
 

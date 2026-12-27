@@ -1,4 +1,4 @@
-//! Zero-dependency CLI argument parser for `below` (`pack`, `tile`, `untile`, `info`).
+//! CLI argument parser for `below` (`pack`, `tile`, `untile`, `info`).
 
 use std::path::PathBuf;
 
@@ -88,6 +88,7 @@ pub enum Command {
         preset: DracoPreset,
         encode_ktx2: bool,
         ktx2_quality: u32,
+        max_texture: u32,
         threads: usize,
     },
     Tile {
@@ -140,6 +141,8 @@ TILE OPTIONS:
   --textures <mode>             external | embedded (default: external)
   --no-ktx2                     Keep non-KTX2 textures as-is without BelowKTX encoding
   --quality <1..255>            BelowKTX quality (default: 64)
+  --max-texture <pixels>        Longest texture side allowed (default: 4096). PNG, JPEG and WebP
+                                textures kept with --no-ktx2 keep their size too
   --workers <n>                 Worker threads (default: auto all cores)
 
 UNTILE OPTIONS:
@@ -201,6 +204,7 @@ pub fn parse_args(args: &[String]) -> Result<Command, String> {
             let mut preset = DracoPreset::Sequential;
             let mut encode_ktx2 = true;
             let mut ktx2_quality = 64u32;
+            let mut max_texture = 4096u32;
             let mut threads = 0usize;
 
             let mut i = 0;
@@ -251,6 +255,14 @@ pub fn parse_args(args: &[String]) -> Result<Command, String> {
                             .parse()
                             .map_err(|_| "Invalid --quality integer")?;
                     }
+                    "--max-texture" => {
+                        i += 1;
+                        max_texture = rest
+                            .get(i)
+                            .and_then(|v| v.parse().ok())
+                            .filter(|&v| v >= 4)
+                            .ok_or("--max-texture needs a size in pixels, such as 4096")?;
+                    }
                     "--workers" | "-j" => {
                         i += 1;
                         threads = rest
@@ -283,6 +295,7 @@ pub fn parse_args(args: &[String]) -> Result<Command, String> {
                 preset,
                 encode_ktx2,
                 ktx2_quality,
+                max_texture,
                 threads,
             })
         }

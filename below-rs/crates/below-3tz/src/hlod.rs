@@ -260,6 +260,8 @@ pub struct HlodOptions {
     pub refine: Refine,
     pub threads: usize,
     pub generator: String,
+    /// JSON text for the tileset's `asset.extras` (the source model's credits).
+    pub asset_extras: Option<String>,
 }
 
 impl Default for HlodOptions {
@@ -279,6 +281,7 @@ impl Default for HlodOptions {
             refine: Refine::Replace,
             threads: 0,             // 0 = auto all cores
             generator: "below-rs/below-3tz".to_string(),
+            asset_extras: None,
         }
     }
 }
@@ -800,6 +803,7 @@ pub fn build_hlod_tiles<P: TileProcessor>(
     let tileset = Tileset {
         version: "1.1".to_string(),
         generator: opts.generator.clone(),
+        asset_extras: opts.asset_extras.clone(),
         geometric_error: if root_out.geometric_error > 0.0 {
             root_out.geometric_error * 2.0
         } else {

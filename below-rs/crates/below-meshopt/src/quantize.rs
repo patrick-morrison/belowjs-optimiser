@@ -9,10 +9,9 @@ use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
 
-use below_glb::json::write_json_str;
 use below_glb::{
     collect_scene_extensions, pad4, read_glb_with_hooks, write_extensions_list, write_glb_raw,
-    write_scene_assets_json, GlbError, MeshPrim, MeshoptBufferViewInfo, ReadHooks, Scene,
+    write_asset_json, write_scene_assets_json, GlbError, MeshPrim, MeshoptBufferViewInfo, ReadHooks, Scene,
 };
 
 use crate::filters::{encode_filter_oct_vec3, Filter};
@@ -640,12 +639,8 @@ fn write_quantized_raw<W: Write>(
     );
 
     let mut json = String::with_capacity(4096);
-    json.push_str(r#"{"asset":{"version":"2.0","generator":"#);
-    write_json_str(
-        scene.asset_generator.as_deref().unwrap_or("below-meshopt"),
-        &mut json,
-    );
-    json.push('}');
+    json.push('{');
+    write_asset_json(scene, "below-meshopt", &mut json);
     write_extensions_list(&mut json, &ext_used, &ext_req);
 
     // One node + one mesh per primitive so each carries its tight local quantization transform
@@ -1268,12 +1263,8 @@ fn write_meshopt_compressed<W: Write>(
     );
 
     let mut json = String::with_capacity(4096);
-    json.push_str(r#"{"asset":{"version":"2.0","generator":"#);
-    write_json_str(
-        scene.asset_generator.as_deref().unwrap_or("below-meshopt"),
-        &mut json,
-    );
-    json.push('}');
+    json.push('{');
+    write_asset_json(scene, "below-meshopt", &mut json);
     write_extensions_list(&mut json, &ext_used, &ext_req);
 
     if !prim_refs.is_empty() {

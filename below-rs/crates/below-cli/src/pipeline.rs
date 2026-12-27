@@ -23,7 +23,7 @@ use below_glb::{
     NormalTextureInfo, OcclusionTextureInfo, PbrMetallicRoughness, ReadHooks, Sampler, Scene,
     Texture, TextureInfo, collect_scene_extensions, pad4, parse_glb_chunks, parse_json,
     read_glb_with_hooks, sniff_image_mime, write_extensions_list, write_glb_file, write_glb_raw,
-    write_glb_to_writer, write_scene_assets_json,
+    write_glb_to_writer, write_asset_json, write_scene_assets_json,
 };
 use below_meshopt::{
     Filter, QuantizeOptions, decode_index_buffer_bytes, decode_index_sequence_bytes,
@@ -33,7 +33,7 @@ use below_simplify::{SimplifyOptions, simplify_escalating};
 
 use crate::args::DracoPreset;
 use crate::image_dec::detect_mime;
-use crate::ktx_enc::{KtxEncodeConfig, TextureEncodeInput, encode_textures_parallel};
+use crate::ktx_enc::{KtxEncodeConfig, TextureEncodeInput, encode_textures_parallel, is_encodable};
 
 pub fn format_bytes(bytes: u64) -> String {
     if bytes < 1024 {
@@ -373,10 +373,8 @@ pub fn write_glb_draco_to_writer<W: std::io::Write>(
     );
 
     let mut json = String::with_capacity(4096);
-    json.push_str(r#"{"asset":{"version":"2.0","generator":"#);
-    let gen = scene.asset_generator.as_deref().unwrap_or("below-rs/below-draco");
-    below_glb::json::write_json_str(gen, &mut json);
-    json.push('}');
+    json.push('{');
+    write_asset_json(scene, "below-rs/below-draco", &mut json);
     write_extensions_list(&mut json, &ext_used, &ext_req);
     json.push_str(r#","scene":0,"scenes":[{"nodes":[0]}],"nodes":[{"mesh":0}],"meshes":[{"primitives":["#);
 
@@ -791,6 +789,7 @@ pub fn cmd_pack(
     preset: DracoPreset,
     encode_ktx2: bool,
     ktx2_quality: u32,
+    max_texture: u32,
     threads: usize,
 ) -> Result<(), String> {
     let t0 = Instant::now();
@@ -843,7 +842,7 @@ pub fn cmd_pack(
     };
     let needs_ktx_work = tex_inputs.iter().any(|t| {
         let m = detect_mime(t.bytes).unwrap_or(t.mime_type);
-        encode_ktx2 && (m == "image/png" || m == "image/jpeg")
+        encode_ktx2 && is_encodable(m)
     });
     let geom_threads = if needs_ktx_work && total_cores >= 4 {
         (total_cores - tex_inputs.len().min(total_cores / 2)).max(2)
@@ -853,18 +852,25 @@ pub fn cmd_pack(
 
     let (welded, ops_ms, simp_ms, encoded_tex, ktx_ms) =
         std::thread::scope(|s| -> Result<_, String> {
-            let ktx_handle = s.spawn(|| {
+            let encode = || {
                 let tk0 = Instant::now();
                 let res = encode_textures_parallel(
                     &tex_inputs,
                     KtxEncodeConfig {
                         enabled: encode_ktx2,
                         quality: ktx2_quality,
+                        max_size: max_texture,
                         threads: total_cores,
                     },
                 );
                 (res, tk0.elapsed().as_secs_f64() * 1000.0)
-            });
+            };
+            // With one worker, textures come first: the two together only need more memory.
+            let (ktx_handle, ktx_done) = if total_cores == 1 {
+                (None, Some(encode()))
+            } else {
+                (Some(s.spawn(encode)), None)
+            };
 
             let t_ops0 = Instant::now();
             scene.join_by_material();
@@ -877,7 +883,9 @@ pub fn cmd_pack(
             }
             let simp_ms = t_simp0.elapsed().as_secs_f64() * 1000.0;
 
-            let (ktx_res, ktx_ms) = ktx_handle.join().unwrap();
+            let (ktx_res, ktx_ms) = ktx_done
+                .or_else(|| ktx_handle.map(|h| h.join().unwrap()))
+                .unwrap();
             Ok((welded, ops_ms, simp_ms, ktx_res?, ktx_ms))
         })?;
 
@@ -1327,8 +1335,7 @@ pub fn cmd_tile(
     for (uid, &si) in unique_src_idx.iter().enumerate() {
         let img = &scene.images[si];
         let actual_mime = detect_mime(&img.data).unwrap_or(&img.mime_type);
-        let will_encode =
-            encode_ktx2 && (actual_mime == "image/png" || actual_mime == "image/jpeg");
+        let will_encode = encode_ktx2 && is_encodable(actual_mime);
         let final_mime = if will_encode || actual_mime == "image/ktx2" {
             "image/ktx2"
         } else {
@@ -1376,6 +1383,7 @@ pub fn cmd_tile(
         enabled: encode_ktx2,
         quality: ktx2_quality,
         threads: total_cores,
+        ..Default::default()
     };
 
     let (encoded_textures, ktx_ms, hlod) = if texture_mode == TextureMode::External {
@@ -1389,7 +1397,7 @@ pub fn cmd_tile(
         };
         let needs_ktx_work = tex_inputs.iter().any(|t| {
             let m = detect_mime(t.bytes).unwrap_or(t.mime_type);
-            encode_ktx2 && (m == "image/png" || m == "image/jpeg")
+            encode_ktx2 && is_encodable(m)
         });
         let tile_threads = if needs_ktx_work && total_cores >= 4 {
             (total_cores - tex_inputs.len().min(total_cores / 2)).max(2)
@@ -1405,6 +1413,7 @@ pub fn cmd_tile(
             texture_mode,
             box_pad_factor,
             threads: tile_threads,
+            asset_extras: scene.credits_json(),
             ..Default::default()
         };
         let processor = BelowTileProcessor {
@@ -1452,6 +1461,7 @@ pub fn cmd_tile(
             texture_mode,
             box_pad_factor,
             threads: total_cores,
+            asset_extras: scene.credits_json(),
             ..Default::default()
         };
         let processor = BelowTileProcessor {
@@ -1727,9 +1737,18 @@ pub fn cmd_untile(
 
     let saved_mats = mat_registry.into_vec();
 
+    let credits = below_glb::parse_json(&ts_bytes)
+        .ok()
+        .and_then(|root| root.get("asset")?.get("extras").cloned());
+
     // Build merged `below_glb::Scene`.
     let mut out_scene = Scene {
         asset_generator: Some("below-rs/untile".to_string()),
+        asset_copyright: credits
+            .as_ref()
+            .and_then(|c| c.get_str("copyright"))
+            .map(|s| s.to_owned()),
+        asset_extras: credits,
         ..Default::default()
     };
 

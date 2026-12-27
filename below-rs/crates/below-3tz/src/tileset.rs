@@ -120,6 +120,9 @@ pub struct TileNode {
 pub struct Tileset {
     pub version: String,
     pub generator: String,
+    /// JSON text for `asset.extras`: the source model's author, licence and so on. Written, but
+    /// not filled in by `from_json_bytes`.
+    pub asset_extras: Option<String>,
     pub geometric_error: f64,
     pub root: TileNode,
 }
@@ -227,6 +230,10 @@ impl Tileset {
         push_json_string(&mut out, &self.version);
         out.push_str(",\"generator\":");
         push_json_string(&mut out, &self.generator);
+        if let Some(ref extras) = self.asset_extras {
+            out.push_str(",\"extras\":");
+            out.push_str(extras);
+        }
         out.push_str("},\"geometricError\":");
         push_json_f64(&mut out, self.geometric_error);
         out.push_str(",\"root\":");
@@ -275,6 +282,7 @@ impl Tileset {
         Ok(Self {
             version,
             generator,
+            asset_extras: None,
             geometric_error,
             root,
         })
@@ -712,6 +720,7 @@ mod tests {
         let ts = Tileset {
             version: "1.1".into(),
             generator: "below-rs/below-3tz".into(),
+            asset_extras: None,
             geometric_error: 4.0,
             root: TileNode {
                 bounding_box: Some([0.0, 0.0, 0.0, 10.0, 0.0, 0.0, 0.0, 10.0, 0.0, 0.0, 0.0, 10.0]),

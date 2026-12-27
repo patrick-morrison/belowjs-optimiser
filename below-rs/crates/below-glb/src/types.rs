@@ -1,5 +1,6 @@
 //! Flat glTF 2.0 scene data structures and MIME sniffing.
 
+use crate::json::JsonValue;
 use std::fmt;
 
 /// Errors produced while reading or writing GLB files.
@@ -43,9 +44,32 @@ pub struct Scene {
     pub images: Vec<ImageData>,
     pub samplers: Vec<Sampler>,
     pub asset_generator: Option<String>,
+    /// `asset.copyright` and `asset.extras`: where model sites put the author, licence and source.
+    pub asset_copyright: Option<String>,
+    pub asset_extras: Option<JsonValue>,
 }
 
 impl Scene {
+    /// The credits as one JSON value for a tileset, whose `asset` has `extras` but no `copyright`.
+    pub fn credits_json(&self) -> Option<String> {
+        let extras = match (&self.asset_extras, &self.asset_copyright) {
+            (None, None) => return None,
+            (Some(extras), None) => extras.clone(),
+            (extras, Some(copyright)) => {
+                let mut fields = match extras {
+                    Some(JsonValue::Object(fields)) => fields.clone(),
+                    Some(other) => vec![("extras".to_string(), other.clone())],
+                    None => Vec::new(),
+                };
+                if !fields.iter().any(|(key, _)| key == "copyright") {
+                    fields.push(("copyright".to_string(), JsonValue::String(copyright.clone())));
+                }
+                JsonValue::Object(fields)
+            }
+        };
+        Some(extras.to_json_string())
+    }
+
     pub fn total_vertices(&self) -> usize {
         self.primitives.iter().map(|p| p.positions.len()).sum()
     }

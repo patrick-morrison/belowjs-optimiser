@@ -21,7 +21,7 @@ fn main() {
             Ok(())
         }
         Command::Version => {
-            println!("below 0.1.0 (pure-Rust, zero external dependencies)");
+            println!("below 0.1.0 (pure Rust)");
             Ok(())
         }
         Command::Info { input } => pipeline::cmd_info(&input),
@@ -36,6 +36,7 @@ fn main() {
             preset,
             encode_ktx2,
             ktx2_quality,
+            max_texture,
             threads,
         } => pipeline::cmd_pack(
             &input,
@@ -48,6 +49,7 @@ fn main() {
             preset,
             encode_ktx2,
             ktx2_quality,
+            max_texture,
             threads,
         ),
         Command::Tile {

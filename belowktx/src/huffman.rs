@@ -1,12 +1,12 @@
 // Exact BasisLZ canonical Huffman encoder & LSB-first BitWriter.
 
 const MAX_INTERNAL_CODE_SIZE: usize = 32;
-const TOTAL_CODELENGTH_CODES: usize = 21;
-const SMALL_ZERO_RUN_CODE: u16 = 17;
-const BIG_ZERO_RUN_CODE: u16 = 18;
-const SMALL_REPEAT_CODE: u16 = 19;
-const BIG_REPEAT_CODE: u16 = 20;
-const SORTED_CODELENGTH_CODES: [usize; TOTAL_CODELENGTH_CODES] = [
+pub(crate) const TOTAL_CODELENGTH_CODES: usize = 21;
+pub(crate) const SMALL_ZERO_RUN_CODE: u16 = 17;
+pub(crate) const BIG_ZERO_RUN_CODE: u16 = 18;
+pub(crate) const SMALL_REPEAT_CODE: u16 = 19;
+pub(crate) const BIG_REPEAT_CODE: u16 = 20;
+pub(crate) const SORTED_CODELENGTH_CODES: [usize; TOTAL_CODELENGTH_CODES] = [
     17, 18, 19, 20, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15, 16,
 ];
 

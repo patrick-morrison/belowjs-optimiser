@@ -223,12 +223,8 @@ pub fn write_glb_to_writer<W: Write>(scene: &Scene, writer: &mut W) -> Result<()
 
     // Build JSON string
     let mut json = String::with_capacity(4096);
-    json.push_str(r#"{"asset":{"version":"2.0","generator":"#);
-    write_json_str(
-        scene.asset_generator.as_deref().unwrap_or("below-glb"),
-        &mut json,
-    );
-    json.push('}');
+    json.push('{');
+    write_asset_json(scene, "below-glb", &mut json);
 
     write_extensions_list(&mut json, &ext_used, &ext_req);
 
@@ -447,6 +443,10 @@ pub fn collect_scene_extensions(
         push_unique(&mut used, "KHR_texture_basisu");
         push_unique(&mut req, "KHR_texture_basisu");
     }
+    if scene.images.iter().any(|i| i.mime_type == "image/webp") {
+        push_unique(&mut used, "EXT_texture_webp");
+        push_unique(&mut req, "EXT_texture_webp");
+    }
     if scene.materials.iter().any(|m| m.unlit) {
         push_unique(&mut used, "KHR_materials_unlit");
     }
@@ -480,6 +480,21 @@ pub fn collect_scene_extensions(
     }
 
     (used, req)
+}
+
+/// Write the glTF `asset` object, keeping the source model's credits.
+pub fn write_asset_json(scene: &Scene, default_generator: &str, json: &mut String) {
+    json.push_str(r#""asset":{"version":"2.0","generator":"#);
+    write_json_str(scene.asset_generator.as_deref().unwrap_or(default_generator), json);
+    if let Some(ref copyright) = scene.asset_copyright {
+        json.push_str(r#","copyright":"#);
+        write_json_str(copyright, json);
+    }
+    if let Some(ref extras) = scene.asset_extras {
+        json.push_str(r#","extras":"#);
+        json.push_str(&extras.to_json_string());
+    }
+    json.push('}');
 }
 
 pub fn write_extensions_list(json: &mut String, used: &[String], req: &[String]) {
@@ -550,6 +565,8 @@ pub fn write_scene_assets_json(
                         r#""extensions":{{"KHR_texture_basisu":{{"source":{}}}}}"#,
                         src
                     );
+                } else if scene.images.get(src).is_some_and(|im| im.mime_type == "image/webp") {
+                    let _ = write!(json, r#""extensions":{{"EXT_texture_webp":{{"source":{}}}}}"#, src);
                 } else {
                     let _ = write!(json, r#""source":{}"#, src);
                 }

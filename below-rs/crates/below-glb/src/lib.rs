@@ -26,7 +26,7 @@ pub use types::{
 };
 pub use writer::{
     collect_scene_extensions, pad4, write_extensions_list, write_glb, write_glb_file,
-    write_glb_raw, write_glb_to_writer, write_scene_assets_json,
+    write_asset_json, write_glb_raw, write_glb_to_writer, write_scene_assets_json,
 };
 
 #[cfg(test)]
@@ -258,5 +258,53 @@ mod tests {
             assert_eq!(n1[i], [0.0, 1.0, 0.0]);
             assert!(n1[i].iter().all(|v| v.is_finite()));
         }
+    }
+
+    fn glb(json: &str) -> Vec<u8> {
+        let mut json = json.as_bytes().to_vec();
+        json.resize(json.len().next_multiple_of(4), b' ');
+        let mut out = b"glTF".to_vec();
+        out.extend_from_slice(&2u32.to_le_bytes());
+        out.extend_from_slice(&(20 + json.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(json.len() as u32).to_le_bytes());
+        out.extend_from_slice(b"JSON");
+        out.extend_from_slice(&json);
+        out
+    }
+
+    #[test]
+    fn credits_survive_reading_and_writing() {
+        let source = glb(
+            r#"{"asset":{"version":"2.0","copyright":"2023 A. Diver","extras":{"author":"Åsa \"Deep\" Berg","license":"CC-BY-4.0","year":2023,"tags":["wreck",true,null]}}}"#,
+        );
+        let scene = read_glb(&source).unwrap();
+        let again = read_glb(&write_glb(&scene).unwrap()).unwrap();
+        assert_eq!(again.asset_copyright.as_deref(), Some("2023 A. Diver"));
+        assert_eq!(again.asset_extras, scene.asset_extras);
+        let extras = again.asset_extras.as_ref().unwrap();
+        assert_eq!(extras.get_str("author"), Some("Åsa \"Deep\" Berg"));
+        assert_eq!(extras.get_f64("year"), Some(2023.0));
+
+        let credits = parse_json(again.credits_json().unwrap().as_bytes()).unwrap();
+        assert_eq!(credits.get_str("license"), Some("CC-BY-4.0"));
+        assert_eq!(credits.get_str("copyright"), Some("2023 A. Diver"));
+    }
+
+    #[test]
+    fn webp_textures_are_kept_and_unknown_kinds_refused() {
+        let file = |ext: &str| {
+            glb(&format!(
+                r#"{{"asset":{{"version":"2.0"}},"images":[{{"uri":"a.webp","mimeType":"image/webp"}}],"textures":[{{"extensions":{{"{ext}":{{"source":0}}}}}}]}}"#
+            ))
+        };
+        let scene = read_glb(&file("EXT_texture_webp")).unwrap();
+        assert_eq!(scene.textures[0].source, Some(0));
+        let written = write_glb(&scene).unwrap();
+        assert_eq!(read_glb(&written).unwrap().textures[0].source, Some(0));
+        let text = String::from_utf8_lossy(&written);
+        assert!(text.contains(r#""extensionsRequired":["EXT_texture_webp"]"#));
+
+        let error = read_glb(&file("EXT_texture_avif")).unwrap_err().to_string();
+        assert!(error.contains("EXT_texture_avif"), "{error}");
     }
 }

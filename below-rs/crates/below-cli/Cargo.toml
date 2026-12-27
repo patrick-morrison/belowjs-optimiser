@@ -2,7 +2,7 @@
 name = "below-cli"
 version = "0.1.0"
 edition = "2021"
-description = "Unified zero-dependency pure-Rust CLI for Below Optimiser (pack, tile, untile, info)"
+description = "Unified pure-Rust CLI for Below Optimiser (pack, tile, untile, info)"
 
 [[bin]]
 name = "below"
@@ -15,3 +15,4 @@ below-glb = { path = "../below-glb" }
 below-meshopt = { path = "../below-meshopt" }
 below-simplify = { path = "../below-simplify" }
 belowktx = { path = "../../../belowktx" }
+image-webp = "0.2.4"

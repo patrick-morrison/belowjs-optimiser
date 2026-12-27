@@ -1,5 +1,6 @@
 pub mod basislz;
 pub mod cluster;
+pub mod decode;
 pub mod etc1s;
 pub mod huffman;
 pub mod ktx2;

@@ -11,10 +11,10 @@ use below_draco::{
     decode_mesh as draco_decode_mesh, encode_mesh as draco_encode_mesh, AttributeData,
     AttributeType, DracoAttribute, DracoMesh, EncodeOptions as DracoEncodeOptions,
 };
-use below_glb::json::{write_json_f32, write_json_str};
+use below_glb::json::write_json_f32;
 use below_glb::{
     collect_scene_extensions, pad4, parse_glb_chunks, parse_json, read_glb_with_hooks,
-    sniff_image_mime, write_extensions_list, write_glb_to_writer, write_scene_assets_json,
+    sniff_image_mime, write_extensions_list, write_glb_to_writer, write_asset_json, write_scene_assets_json,
     DracoPrimitiveInfo, GlbError, MeshPrim, MeshoptBufferViewInfo, ReadHooks, Scene,
 };
 use below_meshopt::{
@@ -561,10 +561,8 @@ pub fn write_glb_draco_streaming(
     );
 
     let mut json = String::with_capacity(4096);
-    json.push_str(r#"{"asset":{"version":"2.0","generator":"#);
-    let gen = scene.asset_generator.as_deref().unwrap_or("below-rs/below-wasm");
-    write_json_str(gen, &mut json);
-    json.push('}');
+    json.push('{');
+    write_asset_json(scene, "below-rs/below-wasm", &mut json);
     write_extensions_list(&mut json, &ext_used, &ext_req);
 
     let mut accessors_json = String::with_capacity(2048);

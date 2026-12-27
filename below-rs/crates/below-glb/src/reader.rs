@@ -145,6 +145,11 @@ pub fn read_glb_with_hooks(bytes: &[u8], hooks: &ReadHooks<'_>) -> Result<Scene,
     let chunks = parse_glb_chunks(bytes)?;
     let root = parse_json(chunks.json).map_err(|e| GlbError::InvalidJson(e.to_string()))?;
 
+    let asset = root.get("asset");
+    let asset_copyright = asset
+        .and_then(|a| a.get_str("copyright"))
+        .map(|s| s.to_owned());
+    let asset_extras = asset.and_then(|a| a.get("extras")).cloned();
     let asset_generator = root
         .get("asset")
         .and_then(|a| a.get_str("generator"))
@@ -281,7 +286,7 @@ pub fn read_glb_with_hooks(bytes: &[u8], hooks: &ReadHooks<'_>) -> Result<Scene,
     // 2. Parse samplers, images, textures, materials
     let samplers = parse_samplers(root.get_array("samplers").unwrap_or(&[]));
     let images = parse_images(root.get_array("images").unwrap_or(&[]), &get_bv_slice)?;
-    let textures = parse_textures(root.get_array("textures").unwrap_or(&[]));
+    let textures = parse_textures(root.get_array("textures").unwrap_or(&[]))?;
     let mut materials = parse_materials(root.get_array("materials").unwrap_or(&[]));
 
     // 3. Parse accessors metadata
@@ -490,6 +495,8 @@ pub fn read_glb_with_hooks(bytes: &[u8], hooks: &ReadHooks<'_>) -> Result<Scene,
         images,
         samplers,
         asset_generator,
+        asset_copyright,
+        asset_extras,
     })
 }
 
@@ -1047,19 +1054,25 @@ fn decode_base64(s: &str) -> Vec<u8> {
     out
 }
 
-fn parse_textures(arr: &[JsonValue]) -> Vec<Texture> {
+fn parse_textures(arr: &[JsonValue]) -> Result<Vec<Texture>, GlbError> {
     arr.iter()
         .map(|t| {
-            let basisu_src = t
-                .get("extensions")
-                .and_then(|e| e.get("KHR_texture_basisu"))
-                .and_then(|b| b.get_usize("source"));
-            let source = basisu_src.or_else(|| t.get_usize("source"));
-            Texture {
+            let extensions = t.get("extensions");
+            let from = |name: &str| extensions?.get(name)?.get_usize("source");
+            let source = from("KHR_texture_basisu")
+                .or_else(|| t.get_usize("source"))
+                .or_else(|| from("EXT_texture_webp"));
+            // Leaving the picture out would make a model that looks fine here and breaks in viewers.
+            if let (None, Some(JsonValue::Object(fields))) = (source, extensions) {
+                if let Some((name, _)) = fields.iter().find(|(_, e)| e.get("source").is_some()) {
+                    return Err(GlbError::UnsupportedExtension(format!("textures using {name}")));
+                }
+            }
+            Ok(Texture {
                 name: t.get_str("name").map(|s| s.to_owned()),
                 sampler: t.get_usize("sampler"),
                 source,
-            }
+            })
         })
         .collect()
 }

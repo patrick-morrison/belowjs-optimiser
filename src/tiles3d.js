@@ -1078,7 +1078,7 @@ function computeVec3MinMax(arr) {
  * Direct zero-copy vectored streaming GLB 2.0 writer for fast uncompressed untile exports.
  * Uses worker-precomputed bounds (zero main-thread float scan) + fs.writevSync!
  */
-function writeMergedGlbFast(outputPath, mergedGroups, textureEntries, hasKtx2) {
+function writeMergedGlbFast(outputPath, mergedGroups, textureEntries, hasKtx2, credits) {
   const bufferViews = [];
   const accessors = [];
   const binViews = []; // Uint8Array / TypedArray views (including padding)
@@ -1185,7 +1185,7 @@ function writeMergedGlbFast(outputPath, mergedGroups, textureEntries, hasKtx2) {
   if (hasUnlit) extensionsUsed.push('KHR_materials_unlit');
 
   const gltf = {
-    asset: { version: '2.0', generator: 'belowjs-optimiser/untile' },
+    asset: { version: '2.0', generator: 'belowjs-optimiser/untile', ...credits },
     scene: 0,
     scenes: [{ name: 'scene', nodes: [0] }],
     nodes: [{ name: 'merged', mesh: 0 }],
@@ -1272,6 +1272,13 @@ export async function untileFrom3tz(inputPath, options = {}) {
     if (version && version !== '1.1') {
       throw new Error(`Expected 3D Tiles 1.1 tileset (got asset.version="${version}").`);
     }
+
+    // Author, licence and so on, which `tile` copied from the source model.
+    const extras = tileset?.asset?.extras;
+    const sourceCredits = {
+      ...(extras?.copyright ? { copyright: extras.copyright } : {}),
+      ...(extras ? { extras } : {}),
+    };
 
     const selected = selectTiles(tileset, { maxDepth, maxError });
     if (selected.length === 0) {
@@ -1500,7 +1507,7 @@ export async function untileFrom3tz(inputPath, options = {}) {
     if ((!weld || useSpatialWeld) && !targetPolygons && !useDraco) {
       const tWrite0 = performance.now();
       onProgress('write', 'Streaming GLB to disk...');
-      const outputSize = writeMergedGlbFast(output, mergedGroups, textureEntries, hasKtx2);
+      const outputSize = writeMergedGlbFast(output, mergedGroups, textureEntries, hasKtx2, sourceCredits);
       const writeMs = Math.round(performance.now() - tWrite0);
       return {
         output,
@@ -1518,6 +1525,7 @@ export async function untileFrom3tz(inputPath, options = {}) {
 
     // Transform path (exact weld / simplify / Draco) via @gltf-transform Document.
     const outDoc = new Document();
+    Object.assign(outDoc.getRoot().getAsset(), sourceCredits);
     const outBuf = outDoc.createBuffer();
     const outScene = outDoc.createScene('scene');
     const docTextures = textureEntries.map((t) => outDoc.createTexture().setImage(t.bytes).setMimeType(t.mimeType));

@@ -1122,6 +1122,16 @@ function copyFloat32VecAttr(attr, vertCount, elemSize) {
     return out;
 }
 
+/**
+ * The source model's author, licence and so on, for the tileset's `asset`.
+ * A tileset has no `copyright` of its own, so that goes in `extras` as well.
+ */
+function sourceCredits(document) {
+    const { copyright, extras } = document.getRoot().getAsset();
+    const credits = { ...(copyright ? { copyright } : {}), ...extras };
+    return Object.keys(credits).length > 0 ? { extras: credits } : {};
+}
+
 function extractSourceScene(document, ktx2Map) {
     const root = document.getRoot();
     const textures = [];
@@ -3238,6 +3248,7 @@ export async function buildTileset3tz(document, deps, options = {}) {
         asset: {
             version: '1.1',
             generator: 'below-optimiser/tiles3d-3tz',
+            ...sourceCredits(document),
         },
         geometricError: rootResult.geometricError > 0
             ? rootResult.geometricError * 2
