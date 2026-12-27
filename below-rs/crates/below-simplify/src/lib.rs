@@ -350,6 +350,45 @@ mod tests {
     }
 
     #[test]
+    fn detail_survives_while_flat_ground_can_still_be_thinned() {
+        // Sharp ridges on a quarter of the ground, the rest nearly flat. There is room to keep
+        // every ridge, so nothing should be flattened to reach the target.
+        let size = 160usize;
+        let height = |x: usize, y: usize| {
+            let gentle = (x as f32 * 0.03).sin() * 0.2 + (y as f32 * 0.04).cos() * 0.2;
+            if x < 80 && y < 80 { gentle + (x % 8).min(8 - x % 8) as f32 } else { gentle }
+        };
+        let w = size + 1;
+        let positions: Vec<_> = (0..w * w).map(|i| [(i % w) as f32, height(i % w, i / w), (i / w) as f32]).collect();
+        let mut indices = vec![];
+        for (x, y) in (0..size * size).map(|i| (i % size, i / size)) {
+            let a = (y * w + x) as u32;
+            let c = a + w as u32;
+            indices.extend_from_slice(&[a, c, a + 1, a + 1, c, c + 1]);
+        }
+        let target = 7_000;
+        let (out, _) = simplify(&positions, None, None, &indices, target, 0.05, &SimplifyOptions::default());
+        assert!(out.len() / 3 <= target, "{} triangles, wanted {target}", out.len() / 3);
+
+        let mut worst = 0.0f32;
+        for t in out.chunks_exact(3) {
+            let [a, b, c] = [t[0], t[1], t[2]].map(|i| positions[i as usize]);
+            let area = (b[0] - a[0]) * (c[2] - a[2]) - (c[0] - a[0]) * (b[2] - a[2]);
+            let range = |k: usize| a[k].min(b[k]).min(c[k]) as usize..=a[k].max(b[k]).max(c[k]) as usize;
+            for (x, y) in range(0).flat_map(|x| range(2).map(move |y| (x, y))) {
+                let (px, py) = (x as f32 - a[0], y as f32 - a[2]);
+                let u = (px * (c[2] - a[2]) - (c[0] - a[0]) * py) / area;
+                let v = ((b[0] - a[0]) * py - px * (b[2] - a[2])) / area;
+                if u >= 0.0 && v >= 0.0 && u + v <= 1.0 {
+                    let y_here = a[1] + u * (b[1] - a[1]) + v * (c[1] - a[1]);
+                    worst = worst.max((y_here - height(x, y)).abs());
+                }
+            }
+        }
+        assert!(worst < 0.5, "the surface moved {worst} on ridges 4 high");
+    }
+
+    #[test]
     fn unlit_vertex_color_mesh_preserves_normals_and_colors() {
         let size = 80usize;
         let mut positions = Vec::new();
