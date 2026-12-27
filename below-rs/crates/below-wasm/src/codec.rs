@@ -15,7 +15,8 @@ use below_glb::json::write_json_f32;
 use below_glb::{
     collect_scene_extensions, pad4, parse_glb_chunks, parse_json, read_glb_with_hooks,
     sniff_image_mime, write_extensions_list, write_glb_to_writer, write_asset_json, write_scene_assets_json,
-    DracoPrimitiveInfo, GlbError, MeshPrim, MeshoptBufferViewInfo, ReadHooks, Scene,
+    DracoPrimitiveInfo, GlbError, MeshPrim, MeshoptBufferViewInfo, PositionGrid, ReadHooks, Scene,
+    ADDED_NORMAL_BITS,
 };
 use below_meshopt::{
     decode_index_buffer_bytes, decode_index_sequence_bytes, decode_vertex_buffer,
@@ -522,8 +523,13 @@ fn encode_prim_draco(prim: &MeshPrim, opts: &DracoEncodeOptions) -> Result<Encod
 pub fn write_glb_draco_streaming(
     scene: &Scene,
     enc_opts: &DracoEncodeOptions,
+    grid: PositionGrid,
     out: &mut Vec<u8>,
 ) -> Result<(), String> {
+    let enc_opts = &DracoEncodeOptions {
+        position_box: Some((grid.origin, grid.size)),
+        ..enc_opts.clone()
+    };
     let mut encoded_prims = Vec::with_capacity(scene.primitives.len());
     for p in &scene.primitives {
         encoded_prims.push(encode_prim_draco(p, enc_opts)?);
@@ -743,26 +749,42 @@ pub fn write_glb_draco_streaming(
 }
 
 /// Write a `Scene` directly into `out` using any supported `BelowCodec`.
-pub fn write_scene_glb(scene: &Scene, codec: BelowCodec, out: &mut Vec<u8>) -> Result<(), String> {
+/// `tile` lines its grid up with the tiles beside it; `added_normals` stores normals the source
+/// did not have at a lower precision.
+pub fn write_scene_glb(
+    scene: &Scene,
+    codec: BelowCodec,
+    tile: bool,
+    added_normals: bool,
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
     out.clear();
     match codec {
         BelowCodec::RawFloat32 => {
             write_glb_to_writer(scene, out).map_err(|e| e.to_string())
         }
         BelowCodec::QuantizedRaw => {
-            let opts = QuantizeOptions::quantized_raw();
+            let opts = QuantizeOptions { tile, ..QuantizeOptions::quantized_raw() };
             write_glb_quantized_to_writer(scene, &opts, out).map_err(|e| e.to_string())
         }
         BelowCodec::Meshopt => {
-            let opts = QuantizeOptions::meshopt();
+            let opts = QuantizeOptions { tile, ..QuantizeOptions::meshopt() };
             write_glb_quantized_to_writer(scene, &opts, out).map_err(|e| e.to_string())
         }
         BelowCodec::DracoSeq20
         | BelowCodec::DracoEb16_12_14
         | BelowCodec::DracoEb14_10_14
         | BelowCodec::DracoEb20 => {
-            let enc_opts = codec.draco_options().unwrap();
-            write_glb_draco_streaming(scene, &enc_opts, out)
+            let mut enc_opts = codec.draco_options().unwrap();
+            if added_normals {
+                enc_opts.quantize_normal = enc_opts.quantize_normal.min(ADDED_NORMAL_BITS);
+            }
+            let grid = if tile {
+                PositionGrid::aligned(scene, codec.pos_bits())
+            } else {
+                PositionGrid::around(scene)
+            };
+            write_glb_draco_streaming(scene, &enc_opts, grid, out)
         }
     }
 }

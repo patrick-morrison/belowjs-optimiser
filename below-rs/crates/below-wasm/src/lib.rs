@@ -429,6 +429,7 @@ pub extern "C" fn bw_scene_load(glb_ptr: *mut u8, glb_len: usize) -> i32 {
         dedup_scene_images(&mut scene);
 
         let polys_initial = scene.total_triangles() as u32;
+        scene.close_part_gaps();
         scene.join_by_material();
         let welded_verts = scene.weld_exact() as u32;
         let polys_current = scene.total_triangles() as u32;
@@ -773,7 +774,17 @@ pub extern "C" fn bw_scene_export_glb(codec: u32) -> i32 {
         reconcile_scene_images(scene, src_textures);
         scene.asset_generator = Some("below-rs/below-wasm".to_string());
 
-        if let Err(e) = write_scene_glb(scene, codec, out_buf) {
+        // Add missing normals for this export only: the scene may be simplified again after it, and
+        // normals have to come from the shape they are shown on.
+        let lacks_normals: Vec<bool> = scene.primitives.iter().map(|p| p.normals.is_none()).collect();
+        scene.ensure_normals();
+        let written = write_scene_glb(scene, codec, false, lacks_normals.iter().all(|&l| l), out_buf);
+        for (p, lacks) in scene.primitives.iter_mut().zip(lacks_normals) {
+            if lacks {
+                p.normals = None;
+            }
+        }
+        if let Err(e) = written {
             out_buf.clear();
             set_error(&mut st, format!("GLB export failed: {e}"));
             return -1;
@@ -1628,6 +1639,34 @@ mod tests {
         ptr
     }
 
+    #[test]
+    fn exports_add_normals_and_keep_parts_together() {
+        let glb = make_curved_no_normal_glb();
+        assert_eq!(bw_scene_load(alloc_copy(&glb), glb.len()), 0);
+        for target in [400, 200] {
+            assert_eq!(bw_scene_simplify(target), 0);
+            for codec in 0..=6 {
+                assert_eq!(bw_scene_export_glb(codec), 0);
+                let out = STATE.with(|cell| decode_glb_bytes(&cell.borrow().out_buf).unwrap());
+                assert!(out.primitives.iter().all(|p| p.normals.is_some()), "codec {codec}");
+                let [a, b] = &out.primitives[..] else { panic!("codec {codec}: parts") };
+                let on_edge = |p: &MeshPrim| -> Vec<[f32; 3]> {
+                    let mut points: Vec<_> =
+                        p.positions.iter().copied().filter(|p| (p[0] - 8.0).abs() < 0.01).collect();
+                    points.sort_by(|p, q| p[2].total_cmp(&q[2]));
+                    points
+                };
+                assert!(on_edge(a).len() >= 5, "codec {codec}");
+                assert_eq!(on_edge(a), on_edge(b), "codec {codec}: a pinhole is left");
+            }
+            // The next, smaller version must work its normals out again.
+            STATE.with(|cell| {
+                assert!(cell.borrow().scene.as_ref().unwrap().primitives.iter().all(|p| p.normals.is_none()));
+            });
+        }
+        bw_scene_free();
+    }
+
     fn read_out_bytes() -> Vec<u8> {
         let ptr = bw_out_ptr();
         let len = bw_out_len();
@@ -1656,12 +1695,12 @@ mod tests {
     fn test_tile_codecs_all_have_normals_leaves_and_parents() {
         let src_glb = make_curved_no_normal_glb();
 
-        // First verify single-GLB export does NOT invent normals when source has none.
+        // A single GLB gets them as well.
         let p = alloc_copy(&src_glb);
         assert_eq!(bw_scene_load(p, src_glb.len()), 0);
         assert_eq!(bw_scene_export_glb(0), 0); // DracoSeq20
         let single_out = read_out_bytes();
-        assert!(!glb_has_normal_every_prim(&single_out), "single-GLB export must leave normals absent");
+        assert!(glb_has_normal_every_prim(&single_out), "single GLB: normals missing");
         bw_scene_free();
 
         // Now verify tile exports via bw_scene_build_3tz for meshopt (1), quantized (2), and draco (3).

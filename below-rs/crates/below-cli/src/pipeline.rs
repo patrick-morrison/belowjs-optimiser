@@ -19,8 +19,8 @@ use below_draco::{
     encode_mesh as draco_encode_mesh,
 };
 use below_glb::{
-    AlphaMode, DracoPrimitiveInfo, GlbError, ImageData, Material, MeshPrim, MeshoptBufferViewInfo,
-    NormalTextureInfo, OcclusionTextureInfo, PbrMetallicRoughness, ReadHooks, Sampler, Scene,
+    ADDED_NORMAL_BITS, AlphaMode, DracoPrimitiveInfo, GlbError, ImageData, Material, MeshPrim, MeshoptBufferViewInfo,
+    NormalTextureInfo, OcclusionTextureInfo, PbrMetallicRoughness, PositionGrid, ReadHooks, Sampler, Scene,
     Texture, TextureInfo, collect_scene_extensions, pad4, parse_glb_chunks, parse_json,
     read_glb_with_hooks, sniff_image_mime, write_extensions_list, write_glb_file, write_glb_raw,
     write_glb_to_writer, write_asset_json, write_scene_assets_json,
@@ -228,6 +228,7 @@ fn preset_to_draco_options(preset: DracoPreset) -> DracoEncodeOptions {
         quantize_texcoord: preset.uv_bits(),
         quantize_color: preset.color_bits(),
         quantize_generic: 10,
+        position_box: None,
         compress_sequential_indices: true,
     }
 }
@@ -308,13 +309,14 @@ fn encode_prim_draco(prim: &MeshPrim, opts: &DracoEncodeOptions) -> Result<Encod
 /// Supports BOTH external shared image URIs (for `.3tz` tiles) and embedded KTX2/PNG/JPEG images.
 pub fn write_glb_draco_to_writer<W: std::io::Write>(
     scene: &Scene,
-    preset: DracoPreset,
+    mut enc_opts: DracoEncodeOptions,
+    grid: PositionGrid,
     parallel_prims: bool,
     writer: &mut W,
 ) -> Result<(), String> {
     use std::fmt::Write as FmtWrite;
 
-    let enc_opts = preset_to_draco_options(preset);
+    enc_opts.position_box = Some((grid.origin, grid.size));
     let encoded_prims: Vec<EncodedDracoPrim> = if parallel_prims && scene.primitives.len() > 1 {
         let mut results: Vec<Result<EncodedDracoPrim, String>> = std::thread::scope(|s| {
             let handles: Vec<_> = scene
@@ -692,6 +694,7 @@ fn write_scene_with_codec(
     scene: &Scene,
     codec: TileCodec,
     preset: DracoPreset,
+    added_normals: bool,
     output: &Path,
 ) -> Result<u64, String> {
     match codec {
@@ -709,7 +712,11 @@ fn write_scene_with_codec(
         TileCodec::Draco => {
             let file = File::create(output).map_err(|e| e.to_string())?;
             let mut writer = BufWriter::with_capacity(1024 * 1024, file);
-            write_glb_draco_to_writer(scene, preset, true, &mut writer)?;
+            let mut opts = preset_to_draco_options(preset);
+            if added_normals {
+                opts.quantize_normal = opts.quantize_normal.min(ADDED_NORMAL_BITS);
+            }
+            write_glb_draco_to_writer(scene, opts, PositionGrid::around(scene), true, &mut writer)?;
             use std::io::Write as _;
             writer.flush().map_err(|e| e.to_string())?;
         }
@@ -809,6 +816,7 @@ pub fn cmd_pack(
     let read_ms = t_read0.elapsed().as_secs_f64() * 1000.0;
 
     scene.record_centre(scale as f64);
+    let adds_normals = scene.primitives.iter().all(|p| p.normals.is_none());
 
     let tris_before = scene.total_triangles();
 
@@ -875,6 +883,7 @@ pub fn cmd_pack(
             };
 
             let t_ops0 = Instant::now();
+            scene.close_part_gaps();
             scene.join_by_material();
             let welded = scene.weld_exact();
             let ops_ms = t_ops0.elapsed().as_secs_f64() * 1000.0;
@@ -883,6 +892,8 @@ pub fn cmd_pack(
             if simplify && scene.total_triangles() > target_polygons {
                 simplify_scene_joint(&mut scene, target_polygons, 0.05, geom_threads);
             }
+            // From the simplified shape: normals picked from the full-detail one come out blotchy.
+            scene.ensure_normals();
             let simp_ms = t_simp0.elapsed().as_secs_f64() * 1000.0;
 
             let (ktx_res, ktx_ms) = ktx_done
@@ -908,7 +919,7 @@ pub fn cmd_pack(
 
     let t_write0 = Instant::now();
     scene.asset_generator = Some("below-rs/pack".to_string());
-    let output_size = write_scene_with_codec(&scene, codec, preset, &out_path)?;
+    let output_size = write_scene_with_codec(&scene, codec, preset, adds_normals, &out_path)?;
     let write_ms = t_write0.elapsed().as_secs_f64() * 1000.0;
     let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
@@ -1225,19 +1236,22 @@ impl<'a> TileProcessor for BelowTileProcessor<'a> {
                 out
             }
             TileCodec::Quantized => {
-                let opts = QuantizeOptions::quantized_raw();
+                let opts = QuantizeOptions { tile: true, ..QuantizeOptions::quantized_raw() };
                 write_glb_quantized(&tile_scene, &opts).map_err(|e| e.to_string())?
             }
             TileCodec::Meshopt => {
                 let opts = QuantizeOptions {
                     optimize_mesh: self.optimize_meshopt,
+                    tile: true,
                     ..QuantizeOptions::meshopt()
                 };
                 write_glb_quantized(&tile_scene, &opts).map_err(|e| e.to_string())?
             }
             TileCodec::Draco => {
                 let mut out = Vec::new();
-                write_glb_draco_to_writer(&tile_scene, self.preset, false, &mut out)?;
+                let grid = PositionGrid::aligned(&tile_scene, self.preset.pos_bits() as u32);
+                let opts = preset_to_draco_options(self.preset);
+                write_glb_draco_to_writer(&tile_scene, opts, grid, false, &mut out)?;
                 out
             }
         };
@@ -1279,6 +1293,8 @@ pub fn cmd_tile(
     let read_ms = t_read0.elapsed().as_secs_f64() * 1000.0;
 
     scene.record_centre(1.0);
+
+    scene.close_part_gaps();
 
     // Compute smooth area-weighted normals across the whole scene before spatial BVH splitting
     // so tile exports never show lighting seams along tile boundaries.
@@ -1854,7 +1870,7 @@ pub fn cmd_untile(
     let simp_ms = t_simp0.elapsed().as_secs_f64() * 1000.0;
 
     let t_write0 = Instant::now();
-    let out_size = write_scene_with_codec(&out_scene, codec, preset, &out_path)?;
+    let out_size = write_scene_with_codec(&out_scene, codec, preset, false, &out_path)?;
     let write_ms = t_write0.elapsed().as_secs_f64() * 1000.0;
     let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
@@ -1979,5 +1995,84 @@ mod tests {
             }
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two strips of different sizes that share a wavy edge, `gap` apart, in separate materials.
+    fn two_part_scene(gap: f32) -> Scene {
+        let mut scene = Scene::default();
+        let edge = |i: usize| {
+            let t = i as f32 * 0.137;
+            [t, (t * 3.1).sin() * 0.21, (t * 1.7).cos() * 0.33]
+        };
+        for (part, reach, dy) in [(0usize, 7.3f32, 0.0f32), (1, -1.9, gap)] {
+            let (mut positions, mut indices) = (Vec::new(), Vec::new());
+            for i in 0..60 {
+                let [x, y, z] = edge(i);
+                positions.push([x, y + dy, z]);
+                positions.push([x, y + 0.1, z + reach]);
+            }
+            for i in 0..59u32 {
+                let (a, b, c, d) = (i * 2, i * 2 + 1, i * 2 + 2, i * 2 + 3);
+                indices.extend(if part == 0 { [a, b, c, c, b, d] } else { [a, c, b, c, d, b] });
+            }
+            scene.materials.push(Material::default());
+            scene.primitives.push(MeshPrim {
+                positions, normals: None, uvs: None, colors: None, indices, material_idx: part,
+            });
+        }
+        scene
+    }
+
+    /// Every edge point of the first part must be, bit for bit, a point of the second.
+    fn assert_edge_meets(a: &MeshPrim, b: &MeshPrim, label: &str) {
+        let near = |p: &[f32; 3], q: &[f32; 3]| (0..3).all(|k| (p[k] - q[k]).abs() < 0.01);
+        let mut pairs = 0;
+        for (i, p) in a.positions.iter().enumerate() {
+            for (j, q) in b.positions.iter().enumerate().filter(|(_, q)| near(p, q)) {
+                assert_eq!(p, q, "{label}: a pinhole is left");
+                if let (Some(na), Some(nb)) = (&a.normals, &b.normals) {
+                    assert!((0..3).all(|k| (na[i][k] - nb[j][k]).abs() < 0.02), "{label}: a shading seam");
+                }
+                pairs += 1;
+            }
+        }
+        assert_eq!(pairs, 60, "{label}");
+    }
+
+    #[test]
+    fn packed_parts_meet_and_have_normals() {
+        let dir = std::env::temp_dir().join(format!("below-cli-parts-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for gap in [0.0, 1.2e-5] {
+            let input = dir.join("parts.glb");
+            std::fs::write(&input, write_glb(&two_part_scene(gap)).unwrap()).unwrap();
+            for codec in [TileCodec::None, TileCodec::Quantized, TileCodec::Meshopt, TileCodec::Draco] {
+                for preset in [DracoPreset::Sequential, DracoPreset::Balanced] {
+                    let out = dir.join("out.glb");
+                    cmd_pack(&input, Some(out.clone()), "", true, 1000, 1.0, codec, preset, false, 64, 4096, 2)
+                        .unwrap();
+                    let (scene, _) = read_glb_any(&out).unwrap();
+                    let label = format!("{codec:?} {preset:?} gap {gap}");
+                    assert_eq!(scene.primitives.len(), 2, "{label}");
+                    assert!(scene.primitives.iter().all(|p| p.normals.is_some()), "{label}: no normals");
+                    assert_edge_meets(&scene.primitives[0], &scene.primitives[1], &label);
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn neighbouring_tiles_meet() {
+        let mut parts = two_part_scene(0.0).primitives.into_iter().map(|p| {
+            let scene = Scene { primitives: vec![p], ..Scene::default() };
+            let grid = PositionGrid::aligned(&scene, 16);
+            let mut glb = Vec::new();
+            let opts = preset_to_draco_options(DracoPreset::Balanced);
+            write_glb_draco_to_writer(&scene, opts, grid, false, &mut glb).unwrap();
+            decode_glb_bytes(&glb).unwrap().primitives.remove(0)
+        });
+        let (a, b) = (parts.next().unwrap(), parts.next().unwrap());
+        assert_edge_meets(&a, &b, "tiles");
     }
 }

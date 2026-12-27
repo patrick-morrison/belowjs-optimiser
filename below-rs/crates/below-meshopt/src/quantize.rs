@@ -11,7 +11,8 @@ use std::path::Path;
 
 use below_glb::{
     collect_scene_extensions, pad4, read_glb_with_hooks, write_extensions_list, write_glb_raw,
-    write_asset_json, write_scene_assets_json, GlbError, MeshPrim, MeshoptBufferViewInfo, ReadHooks, Scene,
+    write_asset_json, write_scene_assets_json, GlbError, MeshPrim, MeshoptBufferViewInfo,
+    PositionGrid, ReadHooks, Scene,
 };
 
 use crate::filters::{encode_filter_oct_vec3, Filter};
@@ -43,6 +44,8 @@ pub struct QuantizeOptions {
     pub meshopt_version: u8,
     /// Use `OCTAHEDRAL` filter for normals in `MeshoptCompressed` mode (2 active bytes/vert).
     pub octahedral_normals: bool,
+    /// The scene is one tile of many, so its grid lines up with the tiles beside it.
+    pub tile: bool,
 }
 
 impl QuantizeOptions {
@@ -53,6 +56,7 @@ impl QuantizeOptions {
             optimize_mesh: false,
             meshopt_version: 1,
             octahedral_normals: false,
+            tile: false,
         }
     }
 
@@ -63,6 +67,7 @@ impl QuantizeOptions {
             optimize_mesh: true,
             meshopt_version: 1,
             octahedral_normals: true,
+            tile: false,
         }
     }
 }
@@ -167,30 +172,16 @@ fn quantize_unorm_u16(v: f32) -> u16 {
     (v.clamp(0.0, 1.0) * 65535.0).round().clamp(0.0, 65535.0) as u16
 }
 
-fn compute_pos_transform(prim: &MeshPrim, signed: bool) -> QuantizeTransform {
-    let (min, max) = prim.bounds().unwrap_or(([0.0; 3], [0.0; 3]));
-    if signed {
-        let cx = (min[0] as f64 + max[0] as f64) * 0.5;
-        let cy = (min[1] as f64 + max[1] as f64) * 0.5;
-        let cz = (min[2] as f64 + max[2] as f64) * 0.5;
-        let half = ((max[0] as f64 - min[0] as f64)
-            .max(max[1] as f64 - min[1] as f64)
-            .max(max[2] as f64 - min[2] as f64)
-            * 0.5)
-            .max(1e-6);
-        QuantizeTransform {
-            translation: [cx, cy, cz],
-            scale: [half, half, half],
-        }
+/// The scene's quantization box, shared by all of its primitives.
+fn scene_transform(scene: &Scene, opts: &QuantizeOptions) -> QuantizeTransform {
+    let grid = if opts.tile { PositionGrid::aligned(scene, 16) } else { PositionGrid::around(scene) };
+    let size = grid.size as f64;
+    let origin = grid.origin.map(|v| v as f64);
+    if opts.position_signed {
+        let half = size * 0.5;
+        QuantizeTransform { translation: origin.map(|v| v + half), scale: [half; 3] }
     } else {
-        let extent = (max[0] as f64 - min[0] as f64)
-            .max(max[1] as f64 - min[1] as f64)
-            .max(max[2] as f64 - min[2] as f64)
-            .max(1e-6);
-        QuantizeTransform {
-            translation: [min[0] as f64, min[1] as f64, min[2] as f64],
-            scale: [extent, extent, extent],
-        }
+        QuantizeTransform { translation: origin, scale: [size; 3] }
     }
 }
 
@@ -212,7 +203,7 @@ struct RawQuantizedPrim {
     material_idx: usize,
 }
 
-fn encode_one_raw_prim(prim: &MeshPrim, opts: &QuantizeOptions) -> RawQuantizedPrim {
+fn encode_one_raw_prim(prim: &MeshPrim, opts: &QuantizeOptions, transform: QuantizeTransform) -> RawQuantizedPrim {
     let mut owned;
     let p: &MeshPrim = if opts.optimize_mesh {
         owned = prim.clone();
@@ -223,7 +214,6 @@ fn encode_one_raw_prim(prim: &MeshPrim, opts: &QuantizeOptions) -> RawQuantizedP
     };
 
     let vcount = p.positions.len();
-    let transform = compute_pos_transform(p, opts.position_signed);
     let inv_scale = 1.0 / transform.scale[0];
 
     let has_uv = p.uvs.is_some();
@@ -431,6 +421,7 @@ fn write_quantized_raw<W: Write>(
     opts: &QuantizeOptions,
     writer: &mut W,
 ) -> Result<(), GlbError> {
+    let transform = scene_transform(scene, opts);
     let encoded: Vec<RawQuantizedPrim> = {
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -441,7 +432,7 @@ fn write_quantized_raw<W: Write>(
                     let mut handles = Vec::new();
                     for (slot, prim) in results.iter_mut().zip(scene.primitives.iter()) {
                         handles.push(s.spawn(move || {
-                            *slot = Some(encode_one_raw_prim(prim, opts));
+                            *slot = Some(encode_one_raw_prim(prim, opts, transform));
                         }));
                     }
                     for h in handles {
@@ -453,7 +444,7 @@ fn write_quantized_raw<W: Write>(
                 scene
                     .primitives
                     .iter()
-                    .map(|p| encode_one_raw_prim(p, opts))
+                    .map(|p| encode_one_raw_prim(p, opts, transform))
                     .collect()
             }
         }
@@ -462,7 +453,7 @@ fn write_quantized_raw<W: Write>(
             scene
                 .primitives
                 .iter()
-                .map(|p| encode_one_raw_prim(p, opts))
+                .map(|p| encode_one_raw_prim(p, opts, transform))
                 .collect()
         }
     };
@@ -776,6 +767,7 @@ struct MeshoptEncodedPrim {
 fn encode_one_meshopt_prim(
     prim: &MeshPrim,
     opts: &QuantizeOptions,
+    transform: QuantizeTransform,
 ) -> Result<MeshoptEncodedPrim, GlbError> {
     let mut owned;
     let p: &MeshPrim = if opts.optimize_mesh {
@@ -787,7 +779,6 @@ fn encode_one_meshopt_prim(
     };
 
     let vcount = p.positions.len();
-    let transform = compute_pos_transform(p, opts.position_signed);
     let inv_scale = 1.0 / transform.scale[0];
 
     let build_pos = || -> Result<(CompressedStream, u32, [i32; 3], [i32; 3]), GlbError> {
@@ -1024,6 +1015,7 @@ fn write_meshopt_compressed<W: Write>(
     opts: &QuantizeOptions,
     writer: &mut W,
 ) -> Result<(), GlbError> {
+    let transform = scene_transform(scene, opts);
     let encoded: Vec<MeshoptEncodedPrim> = {
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -1034,7 +1026,7 @@ fn write_meshopt_compressed<W: Write>(
                     let mut handles = Vec::new();
                     for (slot, prim) in results.iter_mut().zip(scene.primitives.iter()) {
                         handles.push(s.spawn(move || {
-                            *slot = Some(encode_one_meshopt_prim(prim, opts));
+                            *slot = Some(encode_one_meshopt_prim(prim, opts, transform));
                         }));
                     }
                     for h in handles {
@@ -1050,7 +1042,7 @@ fn write_meshopt_compressed<W: Write>(
                 scene
                     .primitives
                     .iter()
-                    .map(|p| encode_one_meshopt_prim(p, opts))
+                    .map(|p| encode_one_meshopt_prim(p, opts, transform))
                     .collect::<Result<Vec<_>, _>>()?
             }
         }
@@ -1059,7 +1051,7 @@ fn write_meshopt_compressed<W: Write>(
             scene
                 .primitives
                 .iter()
-                .map(|p| encode_one_meshopt_prim(p, opts))
+                .map(|p| encode_one_meshopt_prim(p, opts, transform))
                 .collect::<Result<Vec<_>, _>>()?
         }
     };

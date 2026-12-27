@@ -125,6 +125,41 @@ impl Scene {
     }
 }
 
+/// The box positions are quantized over: its lowest corner and its longest side.
+///
+/// Primitives that touch must share one. Over separate boxes, the two copies of a shared vertex
+/// round to different places and pinholes open along the join.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PositionGrid {
+    pub origin: [f32; 3],
+    pub size: f32,
+}
+
+impl PositionGrid {
+    /// The tightest box around the whole scene, for a file that stands alone.
+    pub fn around(scene: &Scene) -> Self {
+        let (min, max) = scene.bounds().unwrap_or(([0.0; 3], [0.0; 3]));
+        let size = (0..3).map(|k| max[k] - min[k]).fold(0.0f32, f32::max);
+        Self { origin: min, size: size.max(1e-6) }
+    }
+
+    /// A box whose steps are a power of two and count from the world origin, for one tile of many.
+    /// Neighbouring tiles of similar size then land on the same grid without knowing of each other.
+    pub fn aligned(scene: &Scene, bits: u32) -> Self {
+        let (min, max) = scene.bounds().unwrap_or(([0.0; 3], [0.0; 3]));
+        let steps = ((1u64 << bits) - 1) as f64;
+        let size = (0..3).map(|k| max[k] as f64 - min[k] as f64).fold(1e-6, f64::max);
+        let mut step = (size / steps).log2().ceil().exp2();
+        loop {
+            let origin = min.map(|v| (v as f64 / step).floor() * step);
+            if (0..3).all(|k| max[k] as f64 - origin[k] <= step * steps) {
+                return Self { origin: origin.map(|v| v as f32), size: (step * steps) as f32 };
+            }
+            step *= 2.0;
+        }
+    }
+}
+
 /// Single flat triangle-mesh primitive in world space.
 #[derive(Debug, Clone)]
 pub struct MeshPrim {

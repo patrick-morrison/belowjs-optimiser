@@ -305,7 +305,7 @@ impl<'a> WasmTileProcessor<'a> {
     ) -> Result<EncodedTile, String> {
         let (tile_scene, used_texture_ids, bounds) = self.build_tile_scene(slices, texture_mode);
         let mut glb_bytes = Vec::new();
-        write_scene_glb(&tile_scene, self.codec, &mut glb_bytes)?;
+        write_scene_glb(&tile_scene, self.codec, true, false, &mut glb_bytes)?;
         Ok(EncodedTile {
             glb_bytes,
             used_texture_ids,

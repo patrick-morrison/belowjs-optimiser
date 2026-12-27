@@ -12,8 +12,8 @@ pub mod writer;
 pub use json::{parse_json, JsonError, JsonValue};
 pub use math::Mat4;
 pub use ops::{
-    compact_prim, ensure_normals, join_by_material, join_primitives_by_material, weld_exact,
-    weld_positions_tolerance, weld_tolerance,
+    close_part_gaps, compact_prim, ensure_normals, join_by_material, join_primitives_by_material, weld_exact,
+    weld_positions_tolerance, weld_tolerance, ADDED_NORMAL_BITS,
 };
 pub use reader::{
     parse_glb_chunks, read_glb, read_glb_file, read_glb_with_hooks, DracoPrimitiveInfo, GlbChunks,
@@ -21,7 +21,7 @@ pub use reader::{
 };
 pub use types::{
     sniff_image_mime, AlphaMode, GlbError, ImageData, Material, MeshPrim, NormalTextureInfo,
-    OcclusionTextureInfo, PbrMetallicRoughness, Sampler, Scene, Texture, TextureInfo,
+    OcclusionTextureInfo, PbrMetallicRoughness, PositionGrid, Sampler, Scene, Texture, TextureInfo,
     TextureTransform,
 };
 pub use writer::{
@@ -153,6 +153,47 @@ mod tests {
         assert_eq!(removed, 2);
         assert_eq!(prim.positions.len(), 3);
         assert_eq!(prim.indices, vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn test_close_part_gaps_only_joins_hairline_gaps_between_parts() {
+        let strip = |dy: f32, material_idx| MeshPrim {
+            positions: vec![[0.0, dy, 0.0], [10.0, dy, 0.0], [0.0, dy + 5.0, 0.0], [10.0, dy + 5.0, 0.0]],
+            normals: None,
+            uvs: None,
+            colors: None,
+            indices: vec![0, 1, 2, 2, 1, 3],
+            material_idx,
+        };
+        let mut scene = Scene::default();
+        scene.primitives = vec![strip(0.0, 0), strip(5.00001, 1), strip(10.01, 2)];
+        assert_eq!(scene.close_part_gaps(), 2);
+        assert_eq!(scene.primitives[1].positions[0], scene.primitives[0].positions[2]);
+        assert_eq!(scene.primitives[1].positions[1], scene.primitives[0].positions[3]);
+        // A gap of 10 mm is part of the model.
+        assert_eq!(scene.primitives[2].positions, strip(10.01, 2).positions);
+        assert_eq!(scene.close_part_gaps(), 0);
+    }
+
+    #[test]
+    fn test_close_part_gaps_pairs_exact_copies_first_and_never_folds() {
+        // The second part has a point 0.6 mm from a corner of the first, listed before that corner's
+        // exact copy. Moving it there would fold the triangle.
+        let part = |positions: Vec<[f32; 3]>, material_idx| MeshPrim {
+            positions,
+            normals: None,
+            uvs: None,
+            colors: None,
+            indices: vec![0, 1, 2],
+            material_idx,
+        };
+        let first = vec![[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 5.0, 0.0]];
+        let second = vec![[10.0006, 0.0, 0.0], [10.0, 0.0, 0.0], [10.0, -5.0, 0.0]];
+        let mut scene = Scene::default();
+        scene.primitives = vec![part(first.clone(), 0), part(second.clone(), 1)];
+        assert_eq!(scene.close_part_gaps(), 0);
+        assert_eq!(scene.primitives[0].positions, first);
+        assert_eq!(scene.primitives[1].positions, second);
     }
 
     #[test]

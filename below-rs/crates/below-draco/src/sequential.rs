@@ -205,7 +205,12 @@ pub fn prepare_attribute(
     match &attr.data {
         AttributeData::F32(floats) => {
             if qbits > 0 {
-                let (params, values) = QuantizationParams::quantize_f32(floats, nc, qbits);
+                let (params, values) = match options.position_box {
+                    Some((min, range)) if attr.attribute_type == AttributeType::Position && nc == 3 => {
+                        QuantizationParams::quantize_f32_in(floats, min.to_vec(), range, qbits)
+                    }
+                    _ => QuantizationParams::quantize_f32(floats, nc, qbits),
+                };
                 Ok(PreparedAttr::Quantized {
                     params,
                     values,

@@ -274,6 +274,9 @@ pub struct EncodeOptions {
     pub quantize_texcoord: u8,
     pub quantize_color: u8,
     pub quantize_generic: u8,
+    /// Box to quantize positions over: lowest corner and longest side. `None` uses the mesh's own.
+    /// Meshes that touch need the same box, or their shared edge decodes to two different places.
+    pub position_box: Option<([f32; 3], f32)>,
     /// If true, uses `SEQUENTIAL_COMPRESSED_INDICES` (delta + rANS) when `method == Sequential`.
     pub compress_sequential_indices: bool,
 }
@@ -294,6 +297,7 @@ impl EncodeOptions {
             quantize_texcoord: quant_bits,
             quantize_color: quant_bits,
             quantize_generic: quant_bits,
+            position_box: None,
             compress_sequential_indices: true,
         }
     }
@@ -312,6 +316,7 @@ impl EncodeOptions {
             quantize_texcoord: texcoord,
             quantize_color: color,
             quantize_generic: 12,
+            position_box: None,
             compress_sequential_indices: true,
         }
     }

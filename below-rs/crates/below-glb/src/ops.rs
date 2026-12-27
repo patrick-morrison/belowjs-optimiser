@@ -4,6 +4,8 @@
 //! - `weld_tolerance(eps)` (O(N) quantized 3D spatial hash grid for Draco tile seams)
 //! - `compact_prim()` (O(V+I) unreferenced vertex & degenerate triangle removal)
 
+use std::collections::{HashMap, HashSet};
+
 use crate::types::{MeshPrim, Scene};
 
 /// Join all primitives sharing the same `material_idx` into one contiguous `MeshPrim` per material.
@@ -676,6 +678,183 @@ fn normalize_f64_to_f32(ax: f64, ay: f64, az: f64) -> [f32; 3] {
     [0.0, 1.0, 0.0]
 }
 
+/// Precision for normals the source did not have: within 0.03 degrees, and far smaller than 20 bits.
+pub const ADDED_NORMAL_BITS: u8 = 12;
+
+/// Farthest apart two copies of a vertex can be and still be closed up, as a share of the scene's
+/// size. Parts rounded to 14 bits over separate boxes, Draco's usual setting, end up at most this
+/// far apart: under 3 mm on a 26 m wreck. Parts rounded to 20 bits are 60 times closer.
+const PART_GAP: f64 = 1.1e-4;
+
+/// Close hairline gaps between primitives, and return how many points moved.
+///
+/// Only points on an open edge of one primitive move, only onto such a point of another, and never
+/// by more than a quarter of the shortest edge there, so no triangle folds or changes shape visibly.
+/// A point that already has an exact copy in another primitive stays where it is.
+pub fn close_part_gaps(scene: &mut Scene) -> usize {
+    if scene.primitives.len() < 2 {
+        return 0;
+    }
+    let Some((min, max)) = scene.bounds() else { return 0 };
+    let size = (0..3).map(|k| max[k] as f64 - min[k] as f64).fold(0.0, f64::max);
+    let gap = size * PART_GAP;
+    if !(gap > 0.0 && gap.is_finite()) {
+        return 0;
+    }
+
+    let open: Vec<Vec<([f32; 3], f32)>> = scene.primitives.iter().map(open_edge_points).collect();
+    // Points that no other primitive has an exact copy of. Usually there are few, or none.
+    let mut lone: HashSet<[u32; 3]> = HashSet::new();
+    {
+        let mut keys: Vec<[u32; 3]> = open.iter().flatten().map(|(p, _)| p.map(canon_f32_bits)).collect();
+        keys.sort_unstable();
+        lone.extend(keys.chunk_by(|a, b| a == b).filter(|run| run.len() == 1).map(|run| run[0]));
+    }
+    if lone.is_empty() {
+        return 0;
+    }
+
+    let cell_size = gap * 4.0;
+    let cell = |v: f64, k: usize| ((v - min[k] as f64) / cell_size).floor() as i64;
+    let reach_of = |shortest: f32| gap.min(shortest as f64 * 0.25);
+    let cells_within = |p: [f32; 3], reach: f64| {
+        let lo: [i64; 3] = std::array::from_fn(|k| cell(p[k] as f64 - reach, k));
+        let hi: [i64; 3] = std::array::from_fn(|k| cell(p[k] as f64 + reach, k));
+        (lo[0]..=hi[0]).flat_map(move |x| {
+            (lo[1]..=hi[1]).flat_map(move |y| (lo[2]..=hi[2]).map(move |z| [x, y, z]))
+        })
+    };
+    // Only points near a lone one are worth remembering.
+    let mut grid: HashMap<[i64; 3], Vec<u32>> = HashMap::new();
+    for &(p, shortest) in open.iter().flatten() {
+        if lone.contains(&p.map(canon_f32_bits)) {
+            for c in cells_within(p, reach_of(shortest)) {
+                grid.entry(c).or_default();
+            }
+        }
+    }
+    // Points met so far that later primitives may close up to, each with how far away they may be.
+    let mut anchors: Vec<([f32; 3], f64)> = Vec::new();
+    let mut anchored: HashSet<[u32; 3]> = HashSet::new();
+    let mut moved = 0;
+
+    for (prim, points) in scene.primitives.iter_mut().zip(open) {
+        let own: HashSet<[u32; 3]> = points
+            .iter()
+            .filter(|(p, _)| grid.contains_key(&std::array::from_fn(|k| cell(p[k] as f64, k))))
+            .map(|(p, _)| p.map(canon_f32_bits))
+            .collect();
+        let mut pairs: Vec<(f64, u32, u32)> = Vec::new();
+        for (n, &(p, shortest)) in points.iter().enumerate() {
+            if !lone.contains(&p.map(canon_f32_bits)) {
+                continue;
+            }
+            let reach = reach_of(shortest);
+            for &i in cells_within(p, reach).filter_map(|c| grid.get(&c)).flatten() {
+                let (q, q_reach) = anchors[i as usize];
+                let d = (0..3).map(|k| (p[k] as f64 - q[k] as f64).powi(2)).sum::<f64>().sqrt();
+                // Moving onto a point this primitive already has would fold it.
+                if d <= reach.min(q_reach) && !own.contains(&q.map(canon_f32_bits)) {
+                    pairs.push((d, n as u32, i));
+                }
+            }
+        }
+
+        // Closest first, and one to one, again so that nothing folds.
+        pairs.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+        let mut taken: HashSet<u32> = HashSet::new();
+        let mut target: HashMap<[u32; 3], [f32; 3]> = HashMap::new();
+        for (_, n, i) in pairs {
+            let key = points[n as usize].0.map(canon_f32_bits);
+            if !target.contains_key(&key) && taken.insert(i) {
+                target.insert(key, anchors[i as usize].0);
+            }
+        }
+
+        for (p, shortest) in points {
+            let key = p.map(canon_f32_bits);
+            let Some(near) = grid.get_mut(&std::array::from_fn(|k| cell(p[k] as f64, k))) else { continue };
+            if !target.contains_key(&key) && anchored.insert(key) {
+                near.push(anchors.len() as u32);
+                anchors.push((p, reach_of(shortest)));
+            }
+        }
+        if !target.is_empty() {
+            moved += target.len();
+            for p in &mut prim.positions {
+                if let Some(to) = target.get(&p.map(canon_f32_bits)) {
+                    *p = *to;
+                }
+            }
+        }
+    }
+    moved
+}
+
+/// Number the distinct positions of a primitive, whatever their other attributes.
+fn distinct_positions(positions: &[[f32; 3]]) -> (Vec<u32>, Vec<[f32; 3]>) {
+    let mask = (positions.len() * 2).next_power_of_two().max(16) - 1;
+    let mut table: Vec<u32> = vec![0; mask + 1];
+    let mut points: Vec<[f32; 3]> = Vec::with_capacity(positions.len());
+    let point_of = positions
+        .iter()
+        .map(|p| {
+            let key = p.map(canon_f32_bits);
+            let mut slot = hash_pos_key(key[0], key[1], key[2]) as usize & mask;
+            loop {
+                match table[slot] {
+                    0 => {
+                        points.push(*p);
+                        table[slot] = points.len() as u32;
+                        return points.len() as u32 - 1;
+                    }
+                    n if points[n as usize - 1].map(canon_f32_bits) == key => return n - 1,
+                    _ => slot = (slot + 1) & mask,
+                }
+            }
+        })
+        .collect();
+    (point_of, points)
+}
+
+/// The points on edges that only one triangle uses, each with the length of its shortest edge.
+fn open_edge_points(prim: &MeshPrim) -> Vec<([f32; 3], f32)> {
+    let indices = &prim.indices;
+    let (point_of, points) = distinct_positions(&prim.positions);
+    let mut edges: Vec<u64> = Vec::with_capacity(indices.len());
+    for tri in indices.chunks_exact(3) {
+        if tri.iter().any(|&i| i as usize >= point_of.len()) {
+            continue;
+        }
+        let [a, b, c] = [0, 1, 2].map(|i| point_of[tri[i] as usize]);
+        if a == b || b == c || c == a {
+            continue;
+        }
+        for (x, y) in [(a, b), (b, c), (c, a)] {
+            edges.push((x.min(y) as u64) << 32 | x.max(y) as u64);
+        }
+    }
+    edges.sort_unstable();
+    let ends = |edge: u64| [(edge >> 32) as usize, edge as u32 as usize];
+
+    let mut open = vec![false; points.len()];
+    for run in edges.chunk_by(|a, b| a == b).filter(|run| run.len() == 1) {
+        for i in ends(run[0]) {
+            open[i] = true;
+        }
+    }
+    let mut shortest = vec![f32::INFINITY; points.len()];
+    for [a, b] in edges.into_iter().map(ends).filter(|&[a, b]| open[a] || open[b]) {
+        let length = (0..3).map(|k| (points[a][k] - points[b][k]).powi(2)).sum::<f32>().sqrt();
+        shortest[a] = shortest[a].min(length);
+        shortest[b] = shortest[b].min(length);
+    }
+    (0..points.len())
+        .filter(|&i| open[i] && points[i].iter().all(|v| v.is_finite()))
+        .map(|i| (points[i], shortest[i]))
+        .collect()
+}
+
 /// Compute area-weighted smooth vertex normals across ALL primitives in the scene
 /// whenever any primitive has `normals: None`.
 ///
@@ -1101,6 +1280,10 @@ fn ensure_normals_sharded_parallel(
 impl Scene {
     /// Compute area-weighted smooth vertex normals across all primitives for any primitive
     /// missing `normals`, without overwriting existing source normals.
+    pub fn close_part_gaps(&mut self) -> usize {
+        close_part_gaps(self)
+    }
+
     pub fn ensure_normals(&mut self) {
         ensure_normals(self);
     }

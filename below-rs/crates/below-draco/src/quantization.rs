@@ -19,7 +19,7 @@ pub struct QuantizationParams {
 }
 
 impl QuantizationParams {
-    /// Compute quantization parameters and quantized integer array for `f32` attribute data.
+    /// Quantize `f32` attribute data over its own bounding box.
     pub fn quantize_f32(
         data: &[f32],
         num_components: usize,
@@ -59,6 +59,19 @@ impl QuantizationParams {
 
         // Draco uses range = 1.0 when all points are identical so inverse_delta is finite.
         let range = if max_delta == 0.0 { 1.0 } else { max_delta };
+        Self::quantize_f32_in(data, min_values, range, quantization_bits)
+    }
+
+    /// Quantize `f32` attribute data over a given box: the lowest corner and the longest side.
+    /// Equal values quantized over the same box decode to the same bits, whichever mesh they are in.
+    pub fn quantize_f32_in(
+        data: &[f32],
+        min_values: Vec<f32>,
+        range: f32,
+        quantization_bits: u8,
+    ) -> (Self, Vec<i32>) {
+        let nc = min_values.len();
+        let num_points = if nc == 0 { 0 } else { data.len() / nc };
         let qbits = quantization_bits.clamp(1, 30);
         let max_q = ((1u64 << qbits) - 1) as f64;
         let max_q_i32 = ((1u64 << qbits) - 1) as i32;
