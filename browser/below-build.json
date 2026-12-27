@@ -4,8 +4,8 @@
   "compiler": "rustc 1.101.0 (4fe83d837 2026-12-22)",
   "target": "wasm32-unknown-unknown",
   "rustflags": "-C target-feature=+simd128",
-  "bytes": 631120,
+  "bytes": 641766,
   "sha256": {
-    "below.wasm": "6afd549c6559054da813c3287beae73948ce2dfa023710afb87c82fac440ac3a"
+    "below.wasm": "6fda310fcd2c68d5c7a5a9373c6a16e5b46893862d852da8794cc1f132c38479"
   }
 }
